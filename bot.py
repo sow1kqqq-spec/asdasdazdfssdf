@@ -1,4 +1,3 @@
-# Python 3.11+ | bot.py | CPython, pyTelegramBotAPI 4.29.1 | Telegram Bot API
 import os
 import io
 import time
@@ -47,13 +46,11 @@ apihelper.READ_TIMEOUT = 120
 apihelper.CONNECT_TIMEOUT = 30
 apihelper.ENABLE_MIDDLEWARE = True
 
-# токены ТОЛЬКО из переменных окружения, в коде не хранить
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
     raise SystemExit("BOT_TOKEN не задан: добавь его в переменные окружения панели")
 bot = TeleBot(BOT_TOKEN, num_threads=16)
 
-# Кэш для мульти-цитат
 chat_history_cache = defaultdict(list)
 
 
@@ -225,7 +222,6 @@ def check_one_group():
                 return True
             role = "pending"
             now -= 86400-600
-        # A newer membership event takes priority over an outstanding request.
         with db:
             db.execute("UPDATE groups SET role=?,checked=? WHERE id=? AND checked=? AND event_time=?",
                        (role, now, *row))

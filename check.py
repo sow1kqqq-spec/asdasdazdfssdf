@@ -1,4 +1,3 @@
-# Python 3.11+ | check.py | CPython | offline Telegram Bot API fixtures
 import os, tempfile, json
 from types import SimpleNamespace as Obj
 from unittest.mock import Mock, patch

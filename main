@@ -1,4 +1,3 @@
-# Python 3.11+ | main | CPython | Telegram Bot API
 import runpy
 
 if __name__ == "__main__":
