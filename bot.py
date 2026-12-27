@@ -980,70 +980,58 @@ _async_loop = asyncio.new_event_loop()
 threading.Thread(target=_async_loop.run_forever, daemon=True).start()
 
 
-async def _recognize_single_wav(shazam, wav_path, sem):
-    async with sem:
-        try:
-            if hasattr(shazam, "recognize"):
-                res = await shazam.recognize(wav_path)
-            else:
-                res = await shazam.recognize_song(wav_path)
-
-            if isinstance(res, dict):
-                track = res.get("track")
-                if track and track.get("title"):
-                    print(f"[Shazam HIT] {os.path.basename(wav_path)} -> {track.get('subtitle')} - {track.get('title')}")
-                    return {
-                        "title": track.get("title", ""),
-                        "artist": track.get("subtitle", ""),
-                        "artwork": (track.get("images") or {}).get("coverarthq", ""),
-                        "url": track.get("url", ""),
-                        "source": "shazam",
-                    }
-        except Exception as e:
-            print(f"[Shazam Attempt Error] {os.path.basename(wav_path)}: {repr(e)}")
-        return None
+class RecognitionUnavailable(Exception):
+    pass
 
 
-async def _recognize_wave_batch(wav_paths, country="US"):
-    try:
-        shazam = Shazam(language="en-US", endpoint_country=country)
-    except TypeError:
+_shazam_lock = asyncio.Lock()
+_shazam_next = 0.0
+
+
+async def _recognize_wave_batch(samples):
+    global _shazam_next
+    async with _shazam_lock:
+        if _shazam_next - time.monotonic() > 2:
+            raise RecognitionUnavailable("Shazam ограничил запросы. Попробуй через минуту.")
         shazam = Shazam()
-
-    sem = asyncio.Semaphore(3)
-    tasks = [asyncio.create_task(_recognize_single_wav(shazam, p, sem)) for p in wav_paths]
-    found = None
-    try:
-        for coro in asyncio.as_completed(tasks):
-            res = await coro
-            if res:
-                found = res
-                for t in tasks:
-                    if not t.done():
-                        t.cancel()
-                break
-    finally:
         try:
-            if hasattr(shazam, "http_client"):
-                client = shazam.http_client
-                if hasattr(client, "close"):
-                    await client.close()
-                elif hasattr(client, "client") and hasattr(client.client, "close"):
-                    await client.client.close()
-        except Exception:
-            pass
-    return found
+            for sample in samples:
+                await asyncio.sleep(max(0, _shazam_next - time.monotonic()))
+                try:
+                    res = await asyncio.wait_for(shazam.recognize(sample), timeout=15)
+                except Exception as exc:
+                    reason = (type(exc).__name__ + str(exc)).lower()
+                    if any(k in reason for k in ("ratelimited", "rate limited", "429")):
+                        _shazam_next = time.monotonic() + 60
+                        raise RecognitionUnavailable("Shazam ограничил запросы. Попробуй через минуту.") from None
+                    logging.warning("Shazam: %s", type(exc).__name__)
+                    raise RecognitionUnavailable("Shazam временно недоступен. Попробуй позже.") from None
+                finally:
+                    _shazam_next = max(_shazam_next, time.monotonic()+1.5)
+                track = res.get("track") if isinstance(res, dict) else None
+                if track and track.get("title"):
+                    return dict(title=track["title"], artist=track.get("subtitle") or "",
+                                artwork=(track.get("images") or {}).get("coverarthq", ""),
+                                url=track.get("url", ""), source="shazam")
+        finally:
+            client = getattr(shazam, "http_client", None)
+            close = getattr(client, "close", None) or getattr(getattr(client, "client", None), "close", None)
+            if close:
+                try:
+                    result = close()
+                    if asyncio.iscoroutine(result):
+                        await result
+                except Exception:
+                    logging.warning("Shazam client cleanup failed")
 
 
-def run_shazam_batch(wav_paths, country="US"):
-    if not wav_paths:
-        return None
+def run_shazam_batch(samples):
+    fut = asyncio.run_coroutine_threadsafe(_recognize_wave_batch(samples), _async_loop)
     try:
-        fut = asyncio.run_coroutine_threadsafe(_recognize_wave_batch(wav_paths, country), _async_loop)
-        return fut.result(timeout=45)
-    except Exception as e:
-        print(f"[Batch Error]: {repr(e)}")
-        return None
+        return fut.result(timeout=40)
+    except TimeoutError:
+        fut.cancel()
+        raise RecognitionUnavailable("Распознавание заняло слишком много времени. Попробуй позже.") from None
 
 
 def audd_recognize(mp3_path):
@@ -1096,91 +1084,33 @@ def build_sliding_offsets(duration):
 
 
 def extract_and_recognize(video_path):
+    import tempfile
+    from pathlib import Path
     duration = get_video_duration(video_path)
-    base = os.path.splitext(video_path)[0]
-    is_very_short = 0 < duration < 4.8
-    print(f"[Recognize] duration={duration:.2f}s file={os.path.basename(video_path)}")
-
-    offsets = build_sliding_offsets(duration)
-    mid_offset = offsets[0]
-    created_files = []
-
-    def cleanup():
-        for f in created_files:
-            try:
-                if os.path.exists(f):
-                    os.remove(f)
-            except Exception:
-                pass
-        created_files.clear()
-
-    try:
-        wave1 = []
-        for idx, off in enumerate(offsets):
-            wav = f"{base}_w1_{idx}.wav"
-            if extract_pcm_window(video_path, wav, ss=off, t=5.2, af_filter=None, loop_input=is_very_short):
-                created_files.append(wav)
-                wave1.append(wav)
-
-        res = run_shazam_batch(wave1, country="US")
-        if res:
-            return res
-        cleanup()
-
-        wave2 = []
-        eq_filters = [
-            ("eq_clean", "highpass=f=120,lowpass=f=7000,dynaudnorm=f=100:g=15"),
-            ("eq_vocal", "highpass=f=220,lowpass=f=4500,acompressor=threshold=-18dB:ratio=3,dynaudnorm=f=100:g=15"),
-        ]
-        sample_points = offsets[:3] if len(offsets) >= 3 else offsets
-        for pt_idx, off in enumerate(sample_points):
-            for fname, flt in eq_filters:
-                wav = f"{base}_w2_{pt_idx}_{fname}.wav"
-                if extract_pcm_window(video_path, wav, ss=off, t=5.5, af_filter=flt, loop_input=is_very_short):
-                    created_files.append(wav)
-                    wave2.append(wav)
-
-        res = run_shazam_batch(wave2, country="GB")
-        if res:
-            return res
-        cleanup()
-
-        wave3 = []
-        speed_filters = [
-            ("pitch_down_12", "asetrate=16000*0.88,aresample=16000"),
-            ("pitch_down_20", "asetrate=16000*0.80,aresample=16000"),
-            ("pitch_down_26", "asetrate=16000*0.74,aresample=16000"),
-            ("pitch_up_14",   "asetrate=16000*1.14,aresample=16000"),
-            ("pitch_up_25",   "asetrate=16000*1.25,aresample=16000"),
-            ("tempo_down_15", "atempo=0.85"),
-            ("tempo_down_22", "atempo=0.78"),
-            ("tempo_up_18",   "atempo=1.18"),
-        ]
-        for sname, sflt in speed_filters:
-            wav = f"{base}_w3_{sname}.wav"
-            full_flt = f"{sflt},highpass=f=100,dynaudnorm=f=100:g=15"
-            if extract_pcm_window(video_path, wav, ss=mid_offset, t=5.5, af_filter=full_flt, loop_input=True):
-                created_files.append(wav)
-                wave3.append(wav)
-
-        res = run_shazam_batch(wave3, country="US")
-        if res:
-            return res
-        cleanup()
-
+    with tempfile.TemporaryDirectory(dir=DOWNLOAD_DIR, prefix="recognize_") as folder:
+        samples = []
+        for i, offset in enumerate(build_sliding_offsets(duration)[:2]):
+            wav = os.path.join(folder, f"{i}.wav")
+            if extract_pcm_window(video_path, wav, ss=offset, t=7, loop_input=0 < duration < 4.8):
+                samples.append(Path(wav).read_bytes())
+        if not samples:
+            raise RecognitionUnavailable("Не удалось прочитать звук. Пришли фрагмент с аудиодорожкой.")
+        failure = None
+        try:
+            match = run_shazam_batch(samples)
+            if match:
+                return match
+        except RecognitionUnavailable as exc:
+            failure = exc
         if AUDD_API_TOKEN:
-            mp3_path = f"{base}_audd.mp3"
-            audd_ss = max(0.0, duration / 2.0 - 6.0) if duration > 14 else 0.0
-            if extract_mp3_for_audd(video_path, mp3_path, ss=audd_ss, t=12.0):
-                created_files.append(mp3_path)
-                res = audd_recognize(mp3_path)
-                if res:
-                    return res
-
-    finally:
-        cleanup()
-
-    return None
+            mp3 = os.path.join(folder, "sample.mp3")
+            if extract_mp3_for_audd(video_path, mp3, ss=max(0, duration/2-6)):
+                match = audd_recognize(mp3)
+                if match:
+                    return match
+        if failure:
+            raise failure
+        return None
 
 
 @bot.message_handler(commands=['start', 'help'])
@@ -1731,6 +1661,8 @@ def audio_reason(exc):
     if isinstance(exc, AudioError):
         return str(exc)
     text = str(exc).casefold()
+    if "drm" in text:
+        return "Трек защищён DRM. Скачать его нельзя. Открой исходную ссылку для прослушивания."
     if "403" in text or "401" in text or "private" in text or "login" in text:
         return "Источник ограничил доступ к треку."
     if "429" in text or "too many requests" in text:
@@ -1947,6 +1879,8 @@ def recognize_and_show_options(message, status_msg, media_path, delete_source=Fa
 
         query = f"{result['artist']} — {result['title']}"
         show_track_selection(message, query, status_msg=status_msg, owner_id=owner_id)
+    except RecognitionUnavailable as exc:
+        safe_edit(f"{E_CROSS} {exc}", chat_id, msg_id, parse_mode="HTML")
     except Exception:
         traceback.print_exc()
         safe_edit(f"{E_CROSS} Ошибка при определении музыки", chat_id, msg_id, parse_mode="HTML")
@@ -2850,7 +2784,7 @@ def handle_all_text(message):
 
 
 if __name__ == '__main__':
-    print("Bot running...")
+    print("Bot running... [media-v2] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
     bot.remove_webhook()
     threading.Thread(target=monitor_groups, daemon=True).start()
     bot.infinity_polling(timeout=30, long_polling_timeout=20, allowed_updates=["message", "callback_query", "my_chat_member", "inline_query"])

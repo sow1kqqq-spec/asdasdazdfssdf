@@ -92,3 +92,21 @@ with tempfile.TemporaryDirectory() as path:
     with Image.open(os.path.join(b.ASSETS,"banner.png")) as banner:
         assert banner.size==(640,360)
     print("UI OK")
+    from unittest.mock import AsyncMock
+    assert "DRM" in b.audio_reason(Exception("This video is DRM protected"))
+    fake = Obj(recognize=AsyncMock(side_effect=Exception("RateLimited")))
+    with patch.object(b,"Shazam",return_value=fake):
+        for _ in range(2):
+            try:
+                b.run_shazam_batch([b"one",b"two"])
+                raise AssertionError("rate limit ignored")
+            except b.RecognitionUnavailable as exc:
+                assert "минуту" in str(exc)
+        assert fake.recognize.await_count==1
+        b._shazam_next=0
+        fake.recognize=AsyncMock(return_value={"track":{"title":"Test"}})
+        with patch.object(b,"AUDD_API_TOKEN",""):
+            assert b.extract_and_recognize(src)["title"]=="Test"
+        assert isinstance(fake.recognize.await_args.args[0],bytes)
+        assert not any(n.startswith("recognize_") for n in os.listdir(b.DOWNLOAD_DIR))
+    print("Recognition OK")
