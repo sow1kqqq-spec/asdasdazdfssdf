@@ -1515,44 +1515,79 @@ with closing(sqlite3.connect(GROUP_DB)) as db, db:
         PRIMARY KEY(chat,uid))""")
 
 
+DEFAULT_MUSIC_CHANNEL = -1005746132019
 channel_lock = threading.Lock()
 
 
+active_music_channel = None
+
+
 def music_channel():
-    with closing(sqlite3.connect(GROUP_DB)) as db:
-        row = db.execute("SELECT chat FROM music_channel WHERE slot=1").fetchone()
-    return row[0] if row else None
+    return active_music_channel
 
 
-@bot.message_handler(commands=["musicchannel"])
-def configure_music_channel(message):
-    if message.chat.type != "private" or message.from_user.id != ADMIN_USER_ID or not addressed_to_us(message.text):
-        return
-    args = message.text.split()
-    if args[1:] == ["off"]:
-        with channel_lock, closing(sqlite3.connect(GROUP_DB)) as db, db:
-            db.execute("DELETE FROM music_channel")
-        return bot.reply_to(message, "Канал отключён. Ранее добавленные треки остались в поиске.")
-    origin = getattr(message.reply_to_message, "forward_origin", None)
-    if getattr(origin, "type", None) != "channel":
-        status = "Канал подключён." if music_channel() else "Канал не подключён."
-        return bot.reply_to(message, status + " Перешли сюда текстовый пост из отдельного закрытого канала "
-            "и ответь на него /musicchannel. Новые аудиопосты будут доступны всем через @. "
-            "Публикуй только музыку, которую можно распространять. Отключение — /musicchannel off.")
-    chat_id = origin.chat.id
+def check_music_channel(chat_id):
     try:
         channel = bot.get_chat(chat_id)
         admin = bot.get_chat_member(chat_id, ADMIN_USER_ID)
         member = bot.get_chat_member(chat_id, BOT_ID)
     except Exception as exc:
         logging.warning("Music channel check failed: %s", type(exc).__name__)
-        return bot.reply_to(message, "Не удалось проверить канал. Добавь бота администратором и повтори команду.")
+        return "Не удалось проверить канал. Добавь бота администратором и повтори команду."
     if channel.type != "channel" or channel.username or channel.has_protected_content:
-        return bot.reply_to(message, "Нужен закрытый канал без защиты контента.")
+        return "Нужен закрытый канал без защиты контента."
     if admin.status not in ("creator", "administrator") or not getattr(member, "can_post_messages", False):
-        return bot.reply_to(message, "Нужны права администратора канала у тебя и право публикации у бота.")
+        return "Нужны права администратора канала у тебя и право публикации у бота."
+    return None
+
+
+def setup_music_channel():
+    global active_music_channel
+    active_music_channel = None
+    with closing(sqlite3.connect(GROUP_DB)) as db:
+        row = db.execute("SELECT chat FROM music_channel WHERE slot=1").fetchone()
+    chat_id = row[0] if row else DEFAULT_MUSIC_CHANNEL
+    if not chat_id:
+        print("[music] disabled")
+        return
+    error = check_music_channel(chat_id)
+    if error:
+        logging.warning("[music] %s /musicchannel on", error)
+        return
+    with channel_lock, closing(sqlite3.connect(GROUP_DB)) as db, db:
+        db.execute("INSERT OR IGNORE INTO music_channel VALUES(1,?)", (chat_id,))
+    active_music_channel = chat_id
+    print("[music] channel ready")
+
+
+@bot.message_handler(commands=["musicchannel"])
+def configure_music_channel(message):
+    global active_music_channel
+    if message.chat.type != "private" or message.from_user.id != ADMIN_USER_ID or not addressed_to_us(message.text):
+        return
+    args = message.text.split()
+    if args[1:] == ["off"]:
+        with channel_lock, closing(sqlite3.connect(GROUP_DB)) as db, db:
+            db.execute("INSERT OR REPLACE INTO music_channel VALUES(1,0)")
+            active_music_channel = None
+        return bot.reply_to(message, "Канал отключён. Ранее добавленные треки остались в поиске.")
+    if args[1:] == ["on"]:
+        chat_id = DEFAULT_MUSIC_CHANNEL
+    else:
+        origin = getattr(message.reply_to_message, "forward_origin", None)
+        if getattr(origin, "type", None) != "channel":
+            current = music_channel()
+            status = f"Подключён канал {current}." if current else "Канал не подключён."
+            return bot.reply_to(message, status + " Подключить настроенный канал — /musicchannel on. "
+                "Чтобы сменить канал, ответь /musicchannel на пересланный пост. "
+                "Все новые аудиопосты доступны через @. Отключение — /musicchannel off.")
+        chat_id = origin.chat.id
+    error = check_music_channel(chat_id)
+    if error:
+        return bot.reply_to(message, error)
     with channel_lock, closing(sqlite3.connect(GROUP_DB)) as db, db:
         db.execute("INSERT OR REPLACE INTO music_channel VALUES(1,?)", (chat_id,))
+        active_music_channel = chat_id
     bot.reply_to(message, "Канал подключён. Все новые аудиопосты доступны пользователям через @. "
                  "Для удаления из общего поиска перешли трек и ответь /deltrack.")
 
@@ -3306,16 +3341,17 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[inline-audio-v12] groups=%s all_group_messages=%s" %
+        print("[inline-audio-v13] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot starting... [inline-audio-v12] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
-    print("[inline-audio-v12] open_tracks=%d" % len(OPEN_TRACKS))
+    print("Bot starting... [inline-audio-v13] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("[inline-audio-v13] open_tracks=%d" % len(OPEN_TRACKS))
     bot.telegram_request(bot.remove_webhook)
+    setup_music_channel()
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()
     bot.infinity_polling(timeout=30, long_polling_timeout=20, allowed_updates=["message", "channel_post", "callback_query", "my_chat_member", "inline_query"])

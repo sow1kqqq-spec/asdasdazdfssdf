@@ -369,3 +369,31 @@ with tempfile.TemporaryDirectory() as path:
     b.configure_music_channel(cfg)
     assert b.music_channel() is None
     print("Private channel binding, permissions, audio indexing, deduplication, failure and disconnect OK")
+
+    api.get_chat.reset_mock()
+    b.setup_music_channel()
+    api.get_chat.assert_not_called()
+    assert b.music_channel() is None
+    with b.closing(b.sqlite3.connect(b.GROUP_DB)) as db,db:
+        db.execute("DELETE FROM music_channel")
+    channel.id=b.DEFAULT_MUSIC_CHANNEL
+    api.get_chat_member.return_value.can_post_messages=False
+    b.setup_music_channel()
+    assert b.music_channel() is None
+    api.get_chat_member.return_value.can_post_messages=True
+    b.setup_music_channel()
+    api.get_chat.assert_called_with(-1005746132019)
+    assert b.music_channel()==-1005746132019
+    b.configure_music_channel(cfg)
+    b.setup_music_channel()
+    assert b.music_channel() is None
+    cfg.text="/musicchannel on"
+    b.configure_music_channel(cfg)
+    assert b.music_channel()==-1005746132019
+    print("Default channel, denied access, persistent off and reactivation OK")
+    api.get_chat_member.return_value.can_post_messages=False
+    b.setup_music_channel()
+    assert b.music_channel() is None
+    api.get_chat_member.return_value.can_post_messages=True
+    b.setup_music_channel()
+    assert b.music_channel()==b.DEFAULT_MUSIC_CHANNEL
