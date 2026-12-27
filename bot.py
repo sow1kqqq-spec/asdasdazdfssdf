@@ -245,11 +245,12 @@ def group_counts():
 
 
 WELCOME_TEXT_HTML = (
-    "<b>Привет! Что найдём?</b>\n\n"
-    "Пришли ссылку на видео или фото, и я скачаю его. "
-    "Напиши название песни или отправь фрагмент, чтобы узнать трек.\n\n"
-    "Хочешь стикер? Ответь на сообщение командой <code>/q</code>."
+    f'{E_WAVE} <b>Привет!</b>\n\n'
+    f'• {E_DL} Скинь ссылку (TikTok, YouTube, Instagram, Pinterest, Tenor, Giphy, Imgur и др.), и я скачаю видео, фото, GIF или музыку!\n'
+    f'• {E_CHAT_Q} Напиши <code>/q</code> в ответ на сообщение в чате, чтобы создать стикер-цитату.'
 )
+
+
 GUIDE_TEXT = (
     "<b>Как пользоваться ботом</b>\n\n"
     "Пришли ссылку на публикацию, чтобы скачать видео или фото.\n\n"
@@ -259,35 +260,44 @@ GUIDE_TEXT = (
 )
 
 
+GROUP_HELP = (
+    "<b>Как пользоваться в группе</b>\n\n"
+    "Скачать видео или фото — пришли ссылку или напиши <code>/download ссылка</code>.\n"
+    "Найти трек — <code>найди название</code> или <code>/find название</code>.\n"
+    "Узнать песню — ответь на видео, аудио или голосовое командой <code>/shazam</code>.\n"
+    "Сделать стикер — ответь на сообщение командой <code>/q</code>."
+)
+
+
+def addressed_to_us(text):
+    first = (text or "").strip().split(maxsplit=1)
+    if not first or not first[0].startswith("/"):
+        return True
+    _, sep, name = first[0].partition("@")
+    return not sep or name.casefold() == bot.user.username.casefold()
+
+
 def send_screen(chat_id, guide=False):
-    markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("К началу" if guide else "Как пользоваться",
-                                          callback_data="home" if guide else "guide"))
-    if guide:
-        markup.add(types.InlineKeyboardButton("Поиск музыки", switch_inline_query=""))
-    path = os.path.join(ASSETS, "guide.png" if guide else "banner.png")
+    if not guide:
+        return bot.send_message(chat_id, WELCOME_TEXT_HTML, parse_mode="HTML")
+    if chat_id < 0:
+        return bot.send_message(chat_id, GROUP_HELP, parse_mode="HTML")
     try:
-        with open(path, "rb") as photo:
-            return bot.send_photo(chat_id, photo, caption=None if guide else WELCOME_TEXT_HTML,
-                                  parse_mode="HTML", reply_markup=markup)
+        with open(os.path.join(ASSETS, "guide.png"), "rb") as photo:
+            return bot.send_photo(chat_id, photo)
     except Exception:
-        return bot.send_message(chat_id, GUIDE_TEXT if guide else WELCOME_TEXT_HTML,
-                                parse_mode="HTML", reply_markup=markup)
+        return bot.send_message(chat_id, GUIDE_TEXT, parse_mode="HTML")
 
 
 @bot.callback_query_handler(func=lambda call: call.data in ("home", "guide"))
 def switch_screen(call):
     bot.answer_callback_query(call.id)
-    if not call.message or call.message.chat.type != "private":
+    if not call.message:
         return
     chat_id = call.message.chat.id
-    if not check_user_subscription(call.from_user.id):
+    if call.message.chat.type == "private" and not check_user_subscription(call.from_user.id):
         return send_subscription_required(chat_id)
     send_screen(chat_id, call.data == "guide")
-    try:
-        bot.delete_message(chat_id, call.message.message_id)
-    except apihelper.ApiTelegramException:
-        pass
 
 
 def _get_base_ytdlp_opts():
@@ -799,6 +809,8 @@ def create_quote_sticker_webp(user_id, display_name, quote_text, user_prefix="")
 
 @bot.message_handler(commands=['q', 'quote'])
 def handle_quote_command(message):
+    if not addressed_to_us(message.text):
+        return
     is_private = message.chat.type == 'private'
     if is_private:
         save_user(message.from_user.id)
@@ -1115,21 +1127,22 @@ def extract_and_recognize(video_path):
 
 @bot.message_handler(commands=['start', 'help'])
 def send_welcome(message):
-    if message.chat.type != 'private':
+    if not addressed_to_us(message.text):
         return
-
-    save_user(message.from_user.id)
-    save_storage_chat_id(message.chat.id)
-
-    if not check_user_subscription(message.from_user.id):
-        send_subscription_required(message.chat.id)
+    if message.chat.type == "private":
+        save_user(message.from_user.id)
+        save_storage_chat_id(message.chat.id)
+        if not check_user_subscription(message.from_user.id):
+            return send_subscription_required(message.chat.id)
+    elif message.chat.type not in ("group", "supergroup"):
         return
+    command = message.text.split()[0].split("@")[0].lower()
+    send_screen(message.chat.id, command == "/help")
 
-    send_screen(message.chat.id, message.text.split("@")[0].split()[0].lower() == "/help")
 
 def clean_search_query(query):
     cleaned = re.sub(
-        r'^/?(?:найти|найди|поиск|ищи|скачать|скачай|шазам|shazam|песня|трек|музыка|текст|слова)(?:@\S+)?\s*',
+        r'^/?(?:find|search|найти|найди|поиск|ищи|скачать|скачай|шазам|shazam|песня|трек|музыка|текст|слова)(?:@\S+)?\s*',
         '',
         query.strip(),
         flags=re.IGNORECASE
@@ -2077,11 +2090,13 @@ def handle_direct_media(message):
         return
 
     caption = (message.caption or '').strip()
+    if not addressed_to_us(caption):
+        return
     is_trigger = bool(re.match(r'^/?(?:найти|найди|шазам|shazam|трек|песня|музыка)\b', caption, flags=re.IGNORECASE))
 
     if is_trigger:
         handle_telegram_media_shazam(message, message)
-    elif message.video or message.video_note or message.voice:
+    else:
         ask_group_shazam_confirmation(message)
 
 
@@ -2723,6 +2738,14 @@ def process_link_download(message, raw_url, auto_shazam=False):
 @bot.message_handler(func=lambda m: m.text is not None)
 def handle_all_text(message):
     text = message.text.strip()
+    if not addressed_to_us(text):
+        return
+    if message.chat.type != "private" and text.startswith("@") and text.split()[0].casefold() == "@" + bot.user.username.casefold():
+        text = text.split(maxsplit=1)[1] if len(text.split(maxsplit=1)) > 1 else "/help"
+        if text == "/help":
+            return send_screen(message.chat.id, True)
+        if not re.search(r"https?://", text) and not text.startswith("/"):
+            text = "найди " + text
     if not text or text.startswith('/start') or text.startswith('/help') or text.startswith('/admin') or re.match(r'^/(?:q|quote)\b', text, re.I):
         return
 
@@ -2734,19 +2757,26 @@ def handle_all_text(message):
 
     url_match = re.search(r'https?://\S+', text)
     has_search_prefix = bool(re.match(
-        r'^/?(?:найти|найди|поиск|ищи|скачать|скачай|шазам|shazam|песня|трек|музыка|текст|слова)\b',
+        r'^/?(?:find|search|найти|найди|поиск|ищи|скачать|скачай|шазам|shazam|песня|трек|музыка|текст|слова)\b',
         text,
         flags=re.IGNORECASE
     ))
 
+    download_cmd = re.match(r"^/?(?:download|скачай|скачать)(?:@\w+)?(?:\s|$)", text, re.I)
+    if download_cmd and not url_match and message.reply_to_message:
+        url_match = re.search(r"https?://\S+", message.reply_to_message.text or message.reply_to_message.caption or "")
+    if download_cmd and not url_match and text.split()[0].split("@")[0].lower() == "/download":
+        return safe_reply(message, "Пришли /download со ссылкой или ответь на сообщение со ссылкой.")
     if url_match:
         raw_url = url_match.group(0)
         clean_url = unwrap_redirect_url(raw_url)
         if not is_supported_url(clean_url) and not is_private and not has_search_prefix:
             return
-        process_link_download(message, clean_url, auto_shazam=has_search_prefix)
+        process_link_download(message, clean_url, auto_shazam=has_search_prefix and not download_cmd)
         return
 
+    if re.match(r"^/shazam(?:@\w+)?$", text, re.I) and not message.reply_to_message:
+        return safe_reply(message, "Ответь командой /shazam на видео, аудио или голосовое сообщение.")
     if has_search_prefix and message.reply_to_message:
         q_after_cmd = clean_search_query(text)
         if not q_after_cmd:
@@ -2774,6 +2804,10 @@ def handle_all_text(message):
             show_track_selection(message, q_text, owner_id=message.from_user.id)
         return
 
+    if not is_private and not text.startswith("/") and message.reply_to_message:
+        sender = getattr(message.reply_to_message, "from_user", None)
+        if sender and sender.id == BOT_ID and len(text) >= 2:
+            return show_track_selection(message, text, owner_id=message.from_user.id)
     if is_private and not text.startswith('/'):
         if not check_user_subscription(message.from_user.id):
             send_subscription_required(chat_id, reply_to_message_id=message.message_id)
@@ -2783,8 +2817,27 @@ def handle_all_text(message):
             show_track_selection(message, text, owner_id=message.from_user.id)
 
 
+INTRO_TEXT = (
+    "Пришли ссылку на видео или фото, и я помогу его скачать.\n\n"
+    "Напиши «найди» и название трека или ответь на видео командой /shazam, чтобы узнать песню. "
+    "Для стикера ответь на сообщение командой /q.\n\n"
+    "Работаю в группах и личных сообщениях."
+)
+
+
+def setup_intro():
+    try:
+        if not bot.get_my_description().description.strip():
+            bot.set_my_description(description=INTRO_TEXT)
+        print("[groups-v3] groups=%s all_group_messages=%s" %
+              (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
+    except Exception as exc:
+        logging.warning("Telegram profile: %s", type(exc).__name__)
+
+
 if __name__ == '__main__':
-    print("Bot running... [media-v2] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("Bot running... [groups-v3] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
     bot.remove_webhook()
+    threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()
     bot.infinity_polling(timeout=30, long_polling_timeout=20, allowed_updates=["message", "callback_query", "my_chat_member", "inline_query"])

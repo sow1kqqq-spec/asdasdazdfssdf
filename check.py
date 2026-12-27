@@ -12,12 +12,13 @@ with tempfile.TemporaryDirectory() as path:
     chat=Obj(id=owner.id,type="private")
     msg=Obj(chat=chat,from_user=owner,text="/start",message_id=9)
     b.send_welcome(msg)
-    assert api.send_photo.call_args.kwargs["caption"]==b.WELCOME_TEXT_HTML
+    api.send_photo.assert_not_called()
+    assert api.send_message.call_args.args[1]==b.WELCOME_TEXT_HTML
     msg.text="/help"
     b.send_welcome(msg)
     assert api.send_photo.call_args.args[1].name.endswith("guide.png")
     b.handle_sub_check_callback(Obj(id="a",message=msg,from_user=owner))
-    assert api.send_photo.call_count==3
+    assert api.send_photo.call_count==1
     group=Obj(id=-5,type="supergroup")
     b.remember_group(Obj(chat=group))
     assert b.group_counts()==(0,0,1)
@@ -110,3 +111,50 @@ with tempfile.TemporaryDirectory() as path:
         assert isinstance(fake.recognize.await_args.args[0],bytes)
         assert not any(n.startswith("recognize_") for n in os.listdir(b.DOWNLOAD_DIR))
     print("Recognition OK")
+    api.user.username="ExampleBot"
+    for kind in ("group","supergroup"):
+        request=Obj(chat=Obj(id=-99,type=kind),from_user=Obj(id=77),message_id=222,reply_to_message=None)
+        with patch.object(b,"check_user_subscription",side_effect=AssertionError("group subscription")), patch.object(b,"show_track_selection") as search, patch.object(b,"process_link_download") as download, patch.object(b,"handle_telegram_media_shazam") as recognize, patch.object(b,"ask_group_shazam_confirmation") as prompt:
+            api.send_photo.reset_mock()
+            api.send_message.reset_mock()
+            request.text="/start@ExampleBot"
+            b.send_welcome(request)
+            api.send_message.assert_called_once_with(-99,b.WELCOME_TEXT_HTML,parse_mode="HTML")
+            request.text="/help"
+            b.send_welcome(request)
+            assert api.send_message.call_args.args[1]==b.GROUP_HELP
+            api.send_photo.assert_not_called()
+            for request.text in ("обычная беседа","/find@OtherBot тест"):
+                b.handle_all_text(request)
+            search.assert_not_called()
+            for request.text in ("найди тест","/find@ExampleBot тест","@ExampleBot тест"):
+                b.handle_all_text(request)
+                search.assert_called_once_with(request,"тест",owner_id=77)
+                search.reset_mock()
+            request.text="/download@ExampleBot https://www.tiktok.com/video/123"
+            b.handle_all_text(request)
+            download.assert_called_once_with(request,"https://www.tiktok.com/video/123",auto_shazam=False)
+            request.text="/shazam@ExampleBot"
+            request.reply_to_message=Obj(video=None,video_note=None,voice=None,audio=audio,document=None)
+            b.handle_all_text(request)
+            recognize.assert_called_once_with(request,request.reply_to_message)
+            media=Obj(chat=request.chat,from_user=request.from_user,video=None,video_note=None,voice=None,audio=audio,document=None,caption="")
+            b.handle_direct_media(media)
+            prompt.assert_called_once_with(media)
+            media.caption="/shazam@ExampleBot"
+            b.handle_direct_media(media)
+            recognize.assert_called_with(media,media)
+            request.text="тест"
+            request.reply_to_message=Obj(from_user=Obj(id=b.BOT_ID))
+            b.handle_all_text(request)
+            search.assert_called_once_with(request,"тест",owner_id=77)
+    print("Group and supergroup OK")
+    api.user.can_join_groups=True
+    api.user.can_read_all_group_messages=False
+    api.get_my_description.return_value=Obj(description="Своё описание")
+    b.setup_intro()
+    api.set_my_description.assert_not_called()
+    api.get_my_description.return_value=Obj(description="")
+    b.setup_intro()
+    api.set_my_description.assert_called_once_with(description=b.INTRO_TEXT)
+    print("Intro OK")
