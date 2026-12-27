@@ -314,3 +314,58 @@ with tempfile.TemporaryDirectory() as path:
     keyboard=json.loads(api.send_message.call_args.kwargs["reply_markup"].to_json())
     assert keyboard["inline_keyboard"][0][0]["switch_inline_query"]==""
     print("Lida / Holiday regression and blank search button OK")
+
+    channel=b.types.Chat(-100999,"channel",title="Library")
+    origin=b.types.MessageOriginChannel(1,channel,1)
+    cfg=Obj(chat=chat,from_user=Obj(id=111),text="/musicchannel",reply_to_message=Obj(forward_origin=origin))
+    api.reset_mock(side_effect=True)
+    api.get_chat.return_value=channel
+    api.get_chat_member.return_value=Obj(status="administrator",can_post_messages=False)
+    b.configure_music_channel(cfg)
+    assert b.music_channel() is None
+    cfg.from_user=owner
+    b.configure_music_channel(cfg)
+    assert b.music_channel() is None
+    api.get_chat_member.return_value.can_post_messages=True
+    channel.username="public"
+    b.configure_music_channel(cfg)
+    assert b.music_channel() is None
+    channel.username=None
+    b.configure_music_channel(cfg)
+    assert b.music_channel()==channel.id
+    api.send_audio.reset_mock()
+    def recording(uid,file_id):
+        return Obj(file_unique_id=uid,file_id=file_id,title=uid,performer="Studio",file_name=uid+".mp3")
+    b.index_sent_audio(Obj(chat=chat,audio=recording("personalonly","private")))
+    api.send_audio.assert_not_called()
+    assert not b.inline_tracks("personalonly",0,919)[0]
+    api.send_audio.return_value=Obj(audio=recording("channeldemo","stored"))
+    add=Obj(chat=chat,from_user=owner,text="/addtrack",reply_to_message=Obj(audio=recording("channeldemo","original")))
+    b.manage_track(add)
+    b.manage_track(add)
+    api.send_audio.assert_called_once_with(channel.id,"original",disable_notification=True,timeout=30)
+    def shared_id(term):
+        page,_=b.inline_audio_page(term,"",919)
+        return json.loads(page[0].to_json())["audio_file_id"]
+    assert shared_id("channeldemo")=="stored"
+    api.send_audio.return_value=Obj(audio=recording("ccrecording","ccstored"))
+    b.index_sent_audio(Obj(chat=chat,audio=recording("ccrecording","ccorig")),open_url="https://example.invalid/open.mp3")
+    assert shared_id("ccrecording")=="ccstored"
+    post=Obj(chat=Obj(id=-100444),audio=recording("newpost","newid"))
+    b.index_channel_post(post)
+    assert not b.inline_tracks("newpost",0,919)[0]
+    post.chat=channel
+    post.has_protected_content=True
+    b.index_channel_post(post)
+    assert not b.inline_tracks("newpost",0,919)[0]
+    post.has_protected_content=False
+    b.index_channel_post(post)
+    assert shared_id("newpost")=="newid"
+    api.send_audio.side_effect=RuntimeError("channel unavailable")
+    add.reply_to_message.audio=recording("failedcopy","bad")
+    b.manage_track(add)
+    assert not b.inline_tracks("failedcopy",0,919)[0]
+    cfg.text="/musicchannel off"
+    b.configure_music_channel(cfg)
+    assert b.music_channel() is None
+    print("Private channel binding, permissions, audio indexing, deduplication, failure and disconnect OK")

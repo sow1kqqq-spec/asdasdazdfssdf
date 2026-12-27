@@ -1509,6 +1509,94 @@ with closing(sqlite3.connect(GROUP_DB)) as db, db:
                        WHERE instr(search,normalized_label(label))=0""")
 
 
+    db.execute("CREATE TABLE IF NOT EXISTS music_channel (slot INTEGER PRIMARY KEY CHECK(slot=1), chat INTEGER NOT NULL)")
+    db.execute("""CREATE TABLE IF NOT EXISTS channel_files(
+        chat INTEGER NOT NULL, uid TEXT NOT NULL, audio TEXT NOT NULL,
+        PRIMARY KEY(chat,uid))""")
+
+
+channel_lock = threading.Lock()
+
+
+def music_channel():
+    with closing(sqlite3.connect(GROUP_DB)) as db:
+        row = db.execute("SELECT chat FROM music_channel WHERE slot=1").fetchone()
+    return row[0] if row else None
+
+
+@bot.message_handler(commands=["musicchannel"])
+def configure_music_channel(message):
+    if message.chat.type != "private" or message.from_user.id != ADMIN_USER_ID or not addressed_to_us(message.text):
+        return
+    args = message.text.split()
+    if args[1:] == ["off"]:
+        with channel_lock, closing(sqlite3.connect(GROUP_DB)) as db, db:
+            db.execute("DELETE FROM music_channel")
+        return bot.reply_to(message, "Канал отключён. Ранее добавленные треки остались в поиске.")
+    origin = getattr(message.reply_to_message, "forward_origin", None)
+    if getattr(origin, "type", None) != "channel":
+        status = "Канал подключён." if music_channel() else "Канал не подключён."
+        return bot.reply_to(message, status + " Перешли сюда текстовый пост из отдельного закрытого канала "
+            "и ответь на него /musicchannel. Новые аудиопосты будут доступны всем через @. "
+            "Публикуй только музыку, которую можно распространять. Отключение — /musicchannel off.")
+    chat_id = origin.chat.id
+    try:
+        channel = bot.get_chat(chat_id)
+        admin = bot.get_chat_member(chat_id, ADMIN_USER_ID)
+        member = bot.get_chat_member(chat_id, BOT_ID)
+    except Exception as exc:
+        logging.warning("Music channel check failed: %s", type(exc).__name__)
+        return bot.reply_to(message, "Не удалось проверить канал. Добавь бота администратором и повтори команду.")
+    if channel.type != "channel" or channel.username or channel.has_protected_content:
+        return bot.reply_to(message, "Нужен закрытый канал без защиты контента.")
+    if admin.status not in ("creator", "administrator") or not getattr(member, "can_post_messages", False):
+        return bot.reply_to(message, "Нужны права администратора канала у тебя и право публикации у бота.")
+    with channel_lock, closing(sqlite3.connect(GROUP_DB)) as db, db:
+        db.execute("INSERT OR REPLACE INTO music_channel VALUES(1,?)", (chat_id,))
+    bot.reply_to(message, "Канал подключён. Все новые аудиопосты доступны пользователям через @. "
+                 "Для удаления из общего поиска перешли трек и ответь /deltrack.")
+
+
+def store_channel_audio(audio):
+    with channel_lock:
+        chat_id = music_channel()
+        if chat_id is None:
+            return audio.file_id
+        with closing(sqlite3.connect(GROUP_DB)) as db:
+            row = db.execute("SELECT audio FROM channel_files WHERE chat=? AND uid=?",
+                             (chat_id, audio.file_unique_id)).fetchone()
+        if row:
+            return row[0]
+        post = bot.send_audio(chat_id, audio.file_id, disable_notification=True, timeout=30)
+        if not post.audio or post.audio.file_unique_id != audio.file_unique_id:
+            raise ValueError("Unexpected channel audio")
+        with closing(sqlite3.connect(GROUP_DB)) as db, db:
+            db.execute("INSERT OR REPLACE INTO channel_files VALUES(?,?,?)",
+                       (chat_id, audio.file_unique_id, post.audio.file_id))
+        return post.audio.file_id
+
+
+@bot.channel_post_handler(content_types=["audio"])
+def index_channel_post(message):
+    if getattr(message, "has_protected_content", False):
+        return
+    audio = message.audio
+    tags = " — ".join(filter(None, (audio.performer, audio.title)))
+    filename = os.path.splitext(audio.file_name or "")[0]
+    label = (tags or filename)[:300]
+    if not search_key(label):
+        return
+    with channel_lock:
+        if message.chat.id != music_channel():
+            return
+        with closing(sqlite3.connect(GROUP_DB)) as db, db:
+            db.execute("INSERT OR REPLACE INTO channel_files VALUES(?,?,?)",
+                       (message.chat.id, audio.file_unique_id, audio.file_id))
+            db.execute("""INSERT INTO tracks VALUES(?,?,?,?) ON CONFLICT(uid)
+                         DO UPDATE SET audio=excluded.audio""",
+                       (audio.file_unique_id, audio.file_id, label, search_key(label+" "+filename)))
+
+
 def index_sent_audio(sent, artist="", title="", open_url=None):
     try:
         chat = getattr(sent, "chat", None)
@@ -1521,7 +1609,13 @@ def index_sent_audio(sent, artist="", title="", open_url=None):
         if not search_key(label) or not audio.file_id or not audio.file_unique_id:
             return
         uid = audio.file_unique_id
-        values = (uid, audio.file_id, label, search_key(label))
+        file_id = audio.file_id
+        if open_url:
+            try:
+                file_id = store_channel_audio(audio)
+            except Exception as exc:
+                logging.warning("Open audio channel copy failed: %s", type(exc).__name__)
+        values = (uid, file_id, label, search_key(label))
         with closing(sqlite3.connect(GROUP_DB)) as db, db:
             if open_url:
                 db.execute("""INSERT INTO tracks VALUES(?,?,?,?) ON CONFLICT(uid)
@@ -1574,7 +1668,16 @@ def manage_track(message):
             label = (parts[1] if len(parts)>1 else tags or filename).strip()[:300]
             if not search_key(label):
                 return bot.reply_to(message, f"Укажи название после {command}.")
-            values = (uid, audio.file_id, label, search_key(" ".join((label, tags, filename))))
+            file_id = audio.file_id
+            if shared:
+                if getattr(message.reply_to_message, "has_protected_content", False):
+                    return bot.reply_to(message, "У этой записи включена защита контента.")
+                try:
+                    file_id = store_channel_audio(audio)
+                except Exception as exc:
+                    logging.warning("Music channel upload failed: %s", type(exc).__name__)
+                    return bot.reply_to(message, "Не удалось сохранить трек в канале. Проверь права бота.")
+            values = (uid, file_id, label, search_key(" ".join((label, tags, filename))))
             if shared:
                 db.execute("INSERT OR REPLACE INTO tracks VALUES(?,?,?,?)", values)
             else:
@@ -3203,16 +3306,16 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[inline-audio-v11] groups=%s all_group_messages=%s" %
+        print("[inline-audio-v12] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot starting... [inline-audio-v11] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
-    print("[inline-audio-v11] open_tracks=%d" % len(OPEN_TRACKS))
+    print("Bot starting... [inline-audio-v12] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("[inline-audio-v12] open_tracks=%d" % len(OPEN_TRACKS))
     bot.telegram_request(bot.remove_webhook)
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()
-    bot.infinity_polling(timeout=30, long_polling_timeout=20, allowed_updates=["message", "callback_query", "my_chat_member", "inline_query"])
+    bot.infinity_polling(timeout=30, long_polling_timeout=20, allowed_updates=["message", "channel_post", "callback_query", "my_chat_member", "inline_query"])
