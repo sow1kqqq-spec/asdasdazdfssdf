@@ -295,3 +295,22 @@ with tempfile.TemporaryDirectory() as path:
         with patch.object(b.apihelper,"get_updates",side_effect=reset) as fetch:
             assert polling.get_updates()==[] and fetch.call_count==1
     print("Telegram reset, timeout, 502, 429, offset, startup, 401 and shutdown OK")
+
+    assert not b.matching_open_tracks("lida")
+    assert not b.matching_open_tracks("lida фото со звездой")
+    assert {row[3] for row in b.matching_open_tracks("holid")} >= {"Holiday Weasel","Holiday Recordings"}
+    with b.closing(b.sqlite3.connect(b.GROUP_DB)) as db,db:
+        db.executemany("INSERT INTO personal_tracks VALUES(?,?,?,?,?)",[
+            (881,"holiday","wrong","Holiday Weasel","holiday weasel"),
+            (881,"photo","right","Lida — Фото со звездой","lida фото со звездой")])
+    for term in ("lida","lida - фото со звездой","фото со звез","LIDA — фото со звездои"+chr(774)):
+        page,_=b.inline_audio_page(b.search_key(term),"",881)
+        assert [json.loads(r.to_json())["audio_file_id"] for r in page]==["right"]
+    with patch.object(b,"search_soundcloud_tracks",return_value=[dict(artist="Unknown",title="Holiday Weasel")]):
+        b.soundcloud_labels.cache_clear()
+        assert not b.soundcloud_labels("lida",1)
+    api.user.username="tiktokmaxsearchbot"
+    b.audio_help(msg)
+    keyboard=json.loads(api.send_message.call_args.kwargs["reply_markup"].to_json())
+    assert keyboard["inline_keyboard"][0][0]["switch_inline_query"]==""
+    print("Lida / Holiday regression and blank search button OK")

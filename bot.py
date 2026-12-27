@@ -1536,13 +1536,13 @@ def index_sent_audio(sent, artist="", title="", open_url=None):
 
 def audio_help(message):
     return bot.send_message(message.chat.id,
-        f"Введи @{bot.user.username} и название или исполнителя, например Komiku. "
+        f"Введи @{bot.user.username} и название или исполнителя. "
         "Выбери запись, чтобы отправить её в чат как аудио. "
         "Скачанные в личке треки сохраняются в твоём поиске. Чтобы убрать трек, ответь на него /unsave. "
         "Записи из открытого каталога доступны всем. "
         "Если песни нет, попробуй другое написание.",
         reply_markup=types.InlineKeyboardMarkup().add(
-            types.InlineKeyboardButton("Выбрать чат", switch_inline_query="Komiku")))
+            types.InlineKeyboardButton("Выбрать чат", switch_inline_query="")))
 
 
 @bot.message_handler(commands=["addtrack", "deltrack", "save", "unsave"])
@@ -1585,9 +1585,14 @@ def manage_track(message):
     bot.reply_to(message, reply, reply_markup=markup)
 
 
+def matches_words(label, words):
+    padded = " " + label
+    return all(" " + word in padded for word in words)
+
+
 def inline_tracks(query, offset, owner=0):
     words = search_key(query).split()[:12]
-    where = " AND ".join("instr(search,?)>0" for _ in words) or "1"
+    where = " AND ".join("instr(' ' || search, ' ' || ?)>0" for _ in words) or "1"
     with closing(sqlite3.connect(GROUP_DB)) as db:
         rows = db.execute("""
             WITH available AS (
@@ -1632,7 +1637,7 @@ def matching_open_tracks(term):
     words = term.split()[:12]
     if not words:
         return ()
-    hits = [row for row in OPEN_TRACKS if all(w in row[0] for w in words)]
+    hits = [row for row in OPEN_TRACKS if matches_words(row[0], words)]
     hits.sort(key=lambda row: (row[0]!=term and row[1]!=term,
                               not row[1].startswith(term), not row[0].startswith(term),
                               sum(w not in row[0].split() for w in words), len(row[0]), row[0]))
@@ -1668,7 +1673,7 @@ def archive_files(identifier, words):
             artist = ", ".join(map(str, artist))
         title = file.get("title") or name.rsplit("/", 1)[-1][:-4]
         label = search_key(f"{artist} {title}")
-        if not all(w in label for w in words) or {"preview", "sample", "teaser"} & set(search_key(name+" "+label).split()):
+        if not matches_words(label, words) or {"preview", "sample", "teaser"} & set(search_key(name+" "+label).split()):
             continue
         url = "https://archive.org/download/" + identifier + "/" + quote(name, safe="/")
         hits.append((label, search_key(title), artist, title, url))
@@ -1718,8 +1723,18 @@ inline_search_slots = threading.BoundedSemaphore(3)
 @functools.lru_cache(maxsize=256)
 def soundcloud_labels(term, minute):
     tracks = search_soundcloud_tracks(term, 10, inline=True)
-    return tuple(dict.fromkeys(search_key(f"{t['artist']} {t['title']}") for t in tracks
-                               if t["artist"] and t["title"]))
+    words = term.split()
+    labels = {}
+    for track in tracks:
+        if not track["artist"] or not track["title"]:
+            continue
+        label = search_key(f"{track['artist']} {track['title']}")
+        tokens = label.split()
+        if all(any(token.startswith(word) or
+                   (len(word) >= 5 and regex.fullmatch(f"(?:{regex.escape(word)}){{e<=1}}", token))
+                   for token in tokens) for word in words):
+            labels[label] = None
+    return tuple(labels)
 
 
 def start_inline_search(term):
@@ -1810,7 +1825,7 @@ def inline_music(query):
             label = "SoundCloud временно недоступен · Повтори поиск"
         button = types.InlineQueryResultsButton(label, start_parameter="audio")
     try:
-        bot.answer_inline_query(query.id, results, cache_time=2, is_personal=True,
+        bot.answer_inline_query(query.id, results, cache_time=0, is_personal=True,
                                 next_offset=next_offset, button=button)
     except apihelper.ApiTelegramException as exc:
         logging.warning("Inline audio: %s", exc.error_code)
@@ -3188,15 +3203,15 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[inline-audio-v10] groups=%s all_group_messages=%s" %
+        print("[inline-audio-v11] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot starting... [inline-audio-v10] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
-    print("[inline-audio-v10] open_tracks=%d" % len(OPEN_TRACKS))
+    print("Bot starting... [inline-audio-v11] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("[inline-audio-v11] open_tracks=%d" % len(OPEN_TRACKS))
     bot.telegram_request(bot.remove_webhook)
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()
