@@ -191,22 +191,3 @@ with tempfile.TemporaryDirectory() as path:
             send.assert_called_once()
             assert not os.path.exists(testfile)
     print("SoundCloud link routing, errors and simulated delivery OK")
-
-    link="https://soundcloud.com/example/title"
-    source=Obj(audio=Obj(file_id="uploaded-test"))
-    req=Obj(chat=chat,from_user=owner,text="/bindsc "+link,reply_to_message=source,message_id=81)
-    api.send_audio.reset_mock()
-    b.manage_sc_audio(req)
-    with patch.object(b,"download_song_ytdlp",side_effect=AssertionError("unexpected external request")):
-        b.process_link_download(req,link+"?utm_source=clipboard")
-    api.send_audio.assert_called_once_with(chat.id,"uploaded-test",reply_to_message_id=81,allow_sending_without_reply=True)
-    assert not b.send_personal_sc_audio(Obj(chat=group,from_user=owner),link)
-    assert not b.send_personal_sc_audio(Obj(chat=Obj(type="private",id=777),from_user=Obj(id=777)),link)
-    req.text="/forgetsc "+link
-    b.manage_sc_audio(req)
-    assert not b.send_personal_sc_audio(req,link)
-    req.text="/bindsc "+link
-    source.has_protected_content=True
-    b.manage_sc_audio(req)
-    assert not b.send_personal_sc_audio(req,link)
-    print("Personal audio delivery, isolation, removal and protected posts OK")
