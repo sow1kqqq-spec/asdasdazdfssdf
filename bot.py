@@ -13,7 +13,7 @@ import traceback
 import hashlib
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import quote_plus, urlparse, unquote, parse_qs
+from urllib.parse import quote, quote_plus, urlparse, unquote, parse_qs
 import functools
 import imageio_ffmpeg
 from PIL import Image, ImageDraw, ImageFont
@@ -1445,10 +1445,12 @@ with closing(sqlite3.connect(GROUP_DB)) as db, db:
 
 def audio_help(message):
     return bot.send_message(message.chat.id,
-        "Отправь мне полный трек как музыку с подписью /save или ответь /save на аудио в этом чате. "
-        "Можно указать имя для поиска, например /save Исполнитель — Название.\n\n"
-        "Ввести в чате: @" + bot.user.username + " название. Нажми на трек, чтобы отправить аудио. "
-        "Твои сохранённые треки видны в поиске только тебе. Для удаления ответь /unsave на аудио.")
+        f"Введи @{bot.user.username} и название или исполнителя, например Komiku. "
+        "Выбери запись, чтобы отправить её в чат как аудио. "
+        "Поиск работает по открытому каталогу и сохранённым трекам. "
+        "Если песни нет, попробуй другое написание.",
+        reply_markup=types.InlineKeyboardMarkup().add(
+            types.InlineKeyboardButton("Выбрать чат", switch_inline_query="Komiku")))
 
 
 @bot.message_handler(commands=["addtrack", "deltrack", "save", "unsave"])
@@ -1509,24 +1511,76 @@ def inline_tracks(query, offset, owner=0):
             for uid, audio in rows[:20]], str(offset+20) if len(rows)>20 else ""
 
 
+def load_open_tracks():
+    path = os.path.join(ASSETS, "open_tracks.json")
+    try:
+        with open(path, encoding="utf-8") as file:
+            catalog = json.load(file)
+        root = catalog["source"] + catalog["revision"] + "/"
+        tracks = []
+        for name in catalog["paths"]:
+            label = name.split("/", 1)[1][:-4]
+            artist, sep, title = label.partition(" - ")
+            if not sep or not title:
+                artist, title = "", label
+            url = root + quote(name, safe="/")
+            tracks.append((search_key(label), search_key(title), artist, title, url))
+        return tracks
+    except (OSError, ValueError, KeyError, IndexError):
+        logging.exception("Open audio catalog unavailable")
+        return []
+
+
+OPEN_TRACKS = load_open_tracks()
+
+
+@functools.lru_cache(maxsize=128)
+def matching_open_tracks(term):
+    words = term.split()[:12]
+    if not words:
+        return ()
+    hits = [row for row in OPEN_TRACKS if all(w in row[0] for w in words)]
+    hits.sort(key=lambda row: (row[0]!=term and row[1]!=term,
+                              not row[1].startswith(term), not row[0].startswith(term),
+                              sum(w not in row[0].split() for w in words), len(row[0]), row[0]))
+    return tuple(hits)
+
+
+def inline_audio_page(term, offset, owner):
+    remote_offset = offset.startswith("open_")
+    start = int(offset.split("_")[-1]) if re.fullmatch(r"(?:open_)?[0-9]{1,8}", offset) else 0
+    results, local_next = ([], "") if remote_offset else inline_tracks(term, start, owner)
+    if local_next or not term:
+        return results, local_next
+    matches = matching_open_tracks(term)
+    cursor = start if remote_offset else 0
+    for _, _, artist, title, url in matches[cursor:cursor+20-len(results)]:
+        results.append(types.InlineQueryResultAudio(
+            id="open_"+hashlib.sha256(url.encode()).hexdigest()[:32],
+            audio_url=url, title=title[:128], performer=artist[:128] or None))
+        cursor += 1
+    return results, f"open_{cursor}" if cursor < len(matches) else ""
+
+
 @bot.inline_handler(func=lambda query: True)
 def inline_music(query):
     term = search_key(query.query)[:180].strip()
-    offset = int(query.offset) if re.fullmatch(r"[0-9]{1,8}", query.offset or "") else 0
+    offset = query.offset or ""
     owner = query.from_user.id
-    results, next_offset = inline_tracks(term, offset, owner)
+    results, next_offset = inline_audio_page(term, offset, owner)
     button = None
     if results and not check_user_subscription(owner):
         results, next_offset = [], ""
         button = types.InlineQueryResultsButton("Проверить подписку", start_parameter="subscribe")
     elif not results and not offset:
-        label = "Трека нет · Добавить аудио" if term else "Добавить музыку для отправки в чат"
+        label = "Нет совпадений · Как искать" if term else "Введи исполнителя или название трека"
         button = types.InlineQueryResultsButton(label, start_parameter="audio")
     try:
-        bot.answer_inline_query(query.id, results, cache_time=0, is_personal=True,
+        bot.answer_inline_query(query.id, results, cache_time=2, is_personal=True,
                                 next_offset=next_offset, button=button)
     except apihelper.ApiTelegramException as exc:
         logging.warning("Inline audio: %s", exc.error_code)
+
 
 
 class MoreButton(types.InlineKeyboardButton):
@@ -2871,14 +2925,15 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[inline-audio-v5] groups=%s all_group_messages=%s" %
+        print("[inline-audio-v6] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot running... [inline-audio-v5] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("Bot running... [inline-audio-v6] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("[inline-audio-v6] open_tracks=%d" % len(OPEN_TRACKS))
     bot.remove_webhook()
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()

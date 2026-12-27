@@ -186,3 +186,14 @@ with tempfile.TemporaryDirectory() as path:
     assert len(first_page)==20 and len(last_page)==2 and not end
     assert ids[0]=="personal" and len(set(ids))==22 and "test1" not in ids
     print("Pagination and deduplication OK")
+    assert len(b.OPEN_TRACKS)>5000
+    with patch.object(b,"check_user_subscription",return_value=True):
+        b.inline_music(Obj(id="catalog",query="Komiku - Ambiant Shock",from_user=Obj(id=918),offset=""))
+        first=json.loads(api.answer_inline_query.call_args.args[1][0].to_json())
+        assert first["type"]=="audio" and first["performer"]=="Komiku" and first["title"]=="Ambiant Shock"
+        assert first["audio_url"].endswith(".mp3") and not first.get("input_message_content")
+        first_page,cursor=b.inline_audio_page("komiku","",918)
+        second_page,_=b.inline_audio_page("komiku",cursor,918)
+        assert cursor and second_page and not {x.id for x in first_page}.intersection(x.id for x in second_page)
+        assert not b.inline_audio_page("lida чсв","",918)[0]
+    print("Automatic MP3 search OK",len(b.OPEN_TRACKS))
