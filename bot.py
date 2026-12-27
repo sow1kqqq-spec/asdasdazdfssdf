@@ -1137,7 +1137,7 @@ def send_welcome(message):
     elif message.chat.type not in ("group", "supergroup"):
         return
     command = message.text.split()[0].split("@")[0].lower()
-    send_screen(message.chat.id, command == "/help")
+    send_screen(message.chat.id, command == "/help" or message.text.split()[1:] == ["help"])
 
 
 def clean_search_query(query):
@@ -1470,24 +1470,87 @@ def inline_tracks(query, offset):
             for uid, audio in rows[:20]], str(offset+20) if len(rows)>20 else ""
 
 
+@functools.lru_cache(maxsize=256)
+def catalog_matches(term, bucket):
+    response = requests.get("https://itunes.apple.com/search", params={
+        "term": term, "country": "RU", "entity": "song", "limit": 20,
+    }, timeout=(1.5, 2.5))
+    response.raise_for_status()
+    rows = []
+    seen = set()
+    for item in response.json().get("results", []):
+        url = item.get("trackViewUrl", "")
+        if urlparse(url).hostname not in ("music.apple.com", "itunes.apple.com") or not url.startswith("https://"):
+            continue
+        artist, title = item.get("artistName"), item.get("trackName")
+        if not artist or not title:
+            continue
+        key = search_key(artist+" "+title)
+        if key in seen:
+            continue
+        seen.add(key)
+        seconds = int(item.get("trackTimeMillis") or 0)//1000
+        cover = item.get("artworkUrl100") or ""
+        rows.append((artist, title, seconds, url, cover if cover.startswith("https://") else None))
+    return rows
+
+
+def public_track_results(term):
+    results = []
+    for artist, title, seconds, url, cover in catalog_matches(term, int(time.monotonic()//300)):
+        duration = f" · {seconds//60}:{seconds%60:02d}" if seconds else ""
+        label = f"{artist} — {title}"
+        results.append(types.InlineQueryResultArticle(
+            "link_"+hashlib.sha256(url.encode()).hexdigest()[:32], label[:120],
+            types.InputTextMessageContent(f"{label}\n{url}"),
+            description="Apple Music · Ссылка"+duration, thumbnail_url=cover,
+            reply_markup=types.InlineKeyboardMarkup().add(
+                types.InlineKeyboardButton("Открыть в Apple Music", url=url))))
+    return results
+
+
+_inline_pool = ThreadPoolExecutor(max_workers=4)
+_inline_slots = threading.BoundedSemaphore(6)
+
+
+def inline_lookup(term):
+    if not _inline_slots.acquire(blocking=False):
+        return []
+    try:
+        job = _inline_pool.submit(public_track_results, term)
+    except RuntimeError:
+        _inline_slots.release()
+        return []
+    job.add_done_callback(lambda _: _inline_slots.release())
+    try:
+        return job.result(timeout=4.5)
+    except Exception as exc:
+        logging.warning("Inline metadata: %s", type(exc).__name__)
+        return []
+
+
 @bot.inline_handler(func=lambda query: True)
 def inline_music(query):
-    raw = query.query.strip()
+    term = search_key(query.query)[:180].strip()
     offset = int(query.offset) if re.fullmatch(r"[0-9]{1,8}", query.offset or "") else 0
-    results, next_offset = [], ""
-    hint = "Введи название трека или исполнителя"
-    if raw:
-        if check_user_subscription(query.from_user.id):
-            results, next_offset = inline_tracks(raw, offset)
-            hint = "В каталоге нет совпадений. Попробуй другое название."
-        else:
-            hint = "Открой бота и проверь подписку на канал."
-    if not results and not offset:
-        results = [types.InlineQueryResultArticle("hint", "🎵 Музыка",
-            types.InputTextMessageContent(hint), description=hint,
-            reply_markup=types.InlineKeyboardMarkup().add(
-                types.InlineKeyboardButton("Поиск музыки", switch_inline_query_current_chat="")))]
-    bot.answer_inline_query(query.id, results, cache_time=2, is_personal=True, next_offset=next_offset)
+    results, next_offset, button = [], "", None
+    if len(term) < 2:
+        button = types.InlineQueryResultsButton("Введи исполнителя или название трека", start_parameter="help")
+    else:
+        results, next_offset = inline_tracks(term, offset)
+        if results and not check_user_subscription(query.from_user.id):
+            results, next_offset = [], ""
+            button = types.InlineQueryResultsButton("Подписка для отправки аудио", start_parameter="subscribe")
+        if not offset and not results:
+            results = inline_lookup(term)
+            if not results and not button:
+                button = types.InlineQueryResultsButton("Нет результатов · Как искать", start_parameter="help")
+    try:
+        bot.answer_inline_query(query.id, results, cache_time=10 if results else 1,
+                                is_personal=True, next_offset=next_offset, button=button)
+    except apihelper.ApiTelegramException as exc:
+        logging.warning("Inline response: %s", exc.error_code)
+
 
 
 class MoreButton(types.InlineKeyboardButton):
@@ -2737,6 +2800,8 @@ def process_link_download(message, raw_url, auto_shazam=False):
 
 @bot.message_handler(func=lambda m: m.text is not None)
 def handle_all_text(message):
+    if getattr(getattr(message, "via_bot", None), "id", None) == BOT_ID:
+        return
     text = message.text.strip()
     if not addressed_to_us(text):
         return
@@ -2829,14 +2894,14 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[groups-v3] groups=%s all_group_messages=%s" %
+        print("[groups-v4] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot running... [groups-v3] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("Bot running... [groups-v4] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
     bot.remove_webhook()
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()

@@ -76,10 +76,22 @@ with tempfile.TemporaryDirectory() as path:
     assert b.inline_tracks("вечер",0)[0]
     print("Audio OK")
     b.inline_music(Obj(id="empty",query="",from_user=owner,offset=""))
-    assert json.loads(api.answer_inline_query.call_args.args[1][0].to_json())["type"]=="article"
-    with patch.object(b,"check_user_subscription",return_value=False):
+    assert not api.answer_inline_query.call_args.args[1] and api.answer_inline_query.call_args.kwargs["button"]
+    with patch.object(b,"inline_lookup",return_value=[]), patch.object(b,"check_user_subscription",return_value=False):
         b.inline_music(Obj(id="blocked",query="вечер",from_user=Obj(id=55),offset=""))
-        assert json.loads(api.answer_inline_query.call_args.args[1][0].to_json())["type"]=="article"
+        assert not api.answer_inline_query.call_args.args[1]
+        assert api.answer_inline_query.call_args.kwargs["button"].start_parameter=="subscribe"
+    with patch.object(b.requests,"get") as get:
+        get.return_value.json.return_value={"results":[dict(artistName="Lida",trackName="ЧСВ",trackViewUrl="https://music.apple.com/ru/album/example",trackTimeMillis=120000)]}
+        b.inline_music(Obj(id="match",query="lida - чсв",from_user=owner,offset=""))
+        entry=json.loads(api.answer_inline_query.call_args.args[1][0].to_json())
+        assert entry["title"]=="Lida — ЧСВ" and "2:00" in entry["description"]
+        assert get.call_args.kwargs["params"]["term"]=="lida чсв"
+        b.catalog_matches.cache_clear()
+    with patch.object(b,"inline_lookup",return_value=[]):
+        b.inline_music(Obj(id="none",query="пустой результат",from_user=owner,offset=""))
+        assert api.answer_inline_query.call_args.args[1]==[]
+    b.handle_all_text(Obj(via_bot=Obj(id=b.BOT_ID)))
     with patch("builtins.open",side_effect=FileNotFoundError):
         b.send_screen(1,True)
         assert api.send_message.call_args.args[1]==b.GUIDE_TEXT
