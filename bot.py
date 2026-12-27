@@ -2372,6 +2372,62 @@ def soundcloud_link(raw):
         return None
 
 
+with closing(sqlite3.connect(GROUP_DB)) as db, db:
+    db.execute("""CREATE TABLE IF NOT EXISTS personal_sc_audio(
+        owner INTEGER NOT NULL, link TEXT NOT NULL, audio TEXT NOT NULL,
+        PRIMARY KEY(owner,link))""")
+
+
+def personal_sc_key(url):
+    parsed = urlparse(url)
+    return hashlib.sha256(parsed._replace(query="", fragment="").geturl().encode()).hexdigest()
+
+
+@bot.message_handler(commands=["bindsc", "forgetsc"])
+def manage_sc_audio(message):
+    if message.chat.type != "private" or not addressed_to_us(message.text):
+        return
+    args = message.text.split()
+    command = args[0].split("@")[0].lower()
+    url = soundcloud_link(args[1]) if len(args) == 2 else None
+    if not url or not urlparse(url).path.strip("/"):
+        return safe_reply(message, f"Укажи ссылку на трек после {command}.")
+    owner = message.from_user.id
+    key = personal_sc_key(url)
+    if command == "/forgetsc":
+        with closing(sqlite3.connect(GROUP_DB)) as db, db:
+            db.execute("DELETE FROM personal_sc_audio WHERE owner=? AND link=?", (owner, key))
+        return safe_reply(message, "Привязка удалена.")
+    source = message.reply_to_message
+    audio = getattr(source, "audio", None)
+    if not audio or getattr(source, "has_protected_content", False):
+        return safe_reply(message, "Ответь командой /bindsc и ссылкой на своё аудио без защиты пересылки.")
+    with closing(sqlite3.connect(GROUP_DB)) as db, db:
+        db.execute("INSERT OR REPLACE INTO personal_sc_audio VALUES(?,?,?)", (owner, key, audio.file_id))
+    return safe_reply(message, "Теперь по этой ссылке я пришлю тебе сохранённое аудио. Удалить — /forgetsc и ссылка.")
+
+
+def send_personal_sc_audio(message, url):
+    if message.chat.type != "private":
+        return False
+    with closing(sqlite3.connect(GROUP_DB)) as db:
+        row = db.execute("SELECT audio FROM personal_sc_audio WHERE owner=? AND link=?",
+                         (message.from_user.id, personal_sc_key(url))).fetchone()
+    if not row:
+        return False
+    try:
+        bot.send_audio(message.chat.id, row[0], reply_to_message_id=message.message_id,
+                       allow_sending_without_reply=True)
+    except apihelper.ApiTelegramException as exc:
+        if exc.error_code == 400:
+            safe_reply(message, "Не удалось отправить сохранённое аудио. Повтори /bindsc со ссылкой в ответ на файл.")
+        else:
+            safe_reply(message, "Telegram не принял аудио. Попробуй позже.")
+    except requests.RequestException:
+        safe_reply(message, "Не удалось подтвердить отправку. Проверь чат перед повтором.")
+    return True
+
+
 def detect_platform(url):
     u = url.lower()
     if "tiktok.com" in u:                      return "TikTok"
@@ -2510,6 +2566,8 @@ def process_link_download(message, raw_url, auto_shazam=False):
         if not parts[0] or (parsed.hostname == "soundcloud.com" and
                             (len(parts) < 2 or parts[1] == "sets" or parts[0] in ("discover","search","stream"))):
             return safe_reply(message, "Пришли ссылку на отдельный трек SoundCloud.")
+        if is_private and send_personal_sc_audio(message, sc_url):
+            return
         status_msg = safe_reply(message, f'{E_DL} <i>Скачиваю с SoundCloud...</i>', parse_mode="HTML")
         if not status_msg:
             return
@@ -2532,7 +2590,10 @@ def process_link_download(message, raw_url, auto_shazam=False):
             except Exception as exc:
                 markup = types.InlineKeyboardMarkup().add(
                     types.InlineKeyboardButton("Открыть в SoundCloud", url=sc_url))
-                safe_edit(f"{E_CROSS} {html.escape(audio_reason(exc))}", chat_id,
+                reason = html.escape(audio_reason(exc))
+                if is_private and "DRM" in reason:
+                    reason += "\nЕсли у тебя есть файл, ответь на него командой /bindsc со ссылкой на трек."
+                safe_edit(f"{E_CROSS} {reason}", chat_id,
                           status_msg.message_id, parse_mode="HTML", reply_markup=markup)
             finally:
                 if song_path and os.path.exists(song_path):
@@ -2817,14 +2878,14 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[bot-v15] groups=%s all_group_messages=%s" %
+        print("[bot-v16] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot starting... [bot-v15] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("Bot starting... [bot-v16] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
     bot.telegram_request(bot.remove_webhook)
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()
