@@ -270,3 +270,28 @@ with tempfile.TemporaryDirectory() as path:
         assert not run_inline(912)
         assert "недоступен" in api.answer_inline_query.call_args.kwargs["button"].text
     print("SoundCloud metadata, private matching, NFC and failure handling OK")
+
+    polling=b.PollingBot("123456:offline",threaded=False)
+    reset=b.requests.ConnectionError("Connection aborted.",ConnectionResetError(104,"Connection reset by peer"))
+    limited=b.apihelper.ApiTelegramException("getUpdates",None,dict(error_code=429,description="slow",parameters=dict(retry_after=9)))
+    gateway=b.apihelper.ApiHTTPException("getUpdates",Obj(status_code=502,reason="Bad Gateway",text=""))
+    with patch.object(b.apihelper,"_get_req_session") as session, patch.object(polling.shutdown_event,"wait",return_value=False) as pause:
+        with patch.object(b.apihelper,"get_updates",side_effect=[reset,b.requests.Timeout(),gateway,limited,[]]) as fetch:
+            assert polling.get_updates(offset=71,timeout=30,long_polling_timeout=20)==[]
+            assert fetch.call_count==5 and all(c.kwargs["offset"]==71 for c in fetch.call_args_list)
+            assert [c.args[0] for c in pause.call_args_list]==[1,2,4,9]
+            assert session.return_value.close.call_count==2
+        with patch.object(b.apihelper,"set_webhook",side_effect=[reset,True]) as startup:
+            assert polling.telegram_request(polling.remove_webhook) is True
+            assert startup.call_count==2
+        denied=b.apihelper.ApiTelegramException("getUpdates",None,dict(error_code=401,description="Unauthorized"))
+        with patch.object(b.apihelper,"get_updates",side_effect=denied) as fetch:
+            try:
+                polling.get_updates()
+                raise AssertionError("401 swallowed")
+            except b.apihelper.ApiTelegramException:
+                assert fetch.call_count==1
+        pause.return_value=True
+        with patch.object(b.apihelper,"get_updates",side_effect=reset) as fetch:
+            assert polling.get_updates()==[] and fetch.call_count==1
+    print("Telegram reset, timeout, 502, 429, offset, startup, 401 and shutdown OK")

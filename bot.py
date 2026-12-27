@@ -52,7 +52,54 @@ apihelper.ENABLE_MIDDLEWARE = True
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 if not BOT_TOKEN:
     raise SystemExit("BOT_TOKEN не задан: добавь его в переменные окружения панели")
-bot = TeleBot(BOT_TOKEN, num_threads=16)
+
+
+class PollingBot(TeleBot):
+    def __init__(self, *args, **kwargs):
+        self.shutdown_event = threading.Event()
+        super().__init__(*args, **kwargs)
+
+    def stop_polling(self):
+        self.shutdown_event.set()
+        super().stop_polling()
+
+    def telegram_request(self, operation, *args, **kwargs):
+        delay = 1
+        failures = 0
+        while not self.shutdown_event.is_set():
+            retry_after = 0
+            try:
+                result = operation(*args, **kwargs)
+            except requests.exceptions.SSLError:
+                raise
+            except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError) as exc:
+                reason = type(exc).__name__
+                apihelper._get_req_session().close()
+                apihelper._get_req_session(reset=True)
+            except (apihelper.ApiTelegramException, apihelper.ApiHTTPException) as exc:
+                code = getattr(exc, "error_code", None) or exc.result.status_code
+                if code == 429:
+                    retry_after = getattr(exc, "result_json", {}).get("parameters", {}).get("retry_after", 0)
+                elif not 500 <= code < 600:
+                    raise
+                reason = str(code)
+            else:
+                if failures:
+                    logging.warning("Telegram %s recovered after %d retries", operation.__name__, failures)
+                return result
+            failures += 1
+            pause = max(delay, retry_after)
+            logging.warning("Telegram %s %s, retry in %ss", operation.__name__, reason, pause)
+            if self.shutdown_event.wait(pause):
+                break
+            delay = min(delay * 2, 30)
+        return []
+
+    def get_updates(self, *args, **kwargs):
+        return self.telegram_request(super().get_updates, *args, **kwargs)
+
+
+bot = PollingBot(BOT_TOKEN, num_threads=16)
 
 chat_history_cache = defaultdict(list)
 
@@ -3141,16 +3188,16 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[inline-audio-v9] groups=%s all_group_messages=%s" %
+        print("[inline-audio-v10] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot running... [inline-audio-v9] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
-    print("[inline-audio-v9] open_tracks=%d" % len(OPEN_TRACKS))
-    bot.remove_webhook()
+    print("Bot starting... [inline-audio-v10] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("[inline-audio-v10] open_tracks=%d" % len(OPEN_TRACKS))
+    bot.telegram_request(bot.remove_webhook)
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()
     bot.infinity_polling(timeout=30, long_polling_timeout=20, allowed_updates=["message", "callback_query", "my_chat_member", "inline_query"])
