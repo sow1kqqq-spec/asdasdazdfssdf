@@ -1601,10 +1601,33 @@ def handle_picked_track(call):
         pass
 
     def do_download():
+        song_path = None
         try:
-            deliver_soundcloud_audio(chat_id, reply_target, track_info["url"], track_info)
+            dl_res = download_song_ytdlp(track_info['url'])
+            if not dl_res or not os.path.exists(dl_res['path']):
+                bot.send_message(chat_id, f"{E_CROSS} Не удалось скачать трек", parse_mode="HTML", reply_to_message_id=reply_target)
+                return
+
+            song_path = dl_res['path']
+            send_downloaded_song(
+                chat_id,
+                reply_target,
+                dl_res,
+                override_title=track_info['title'],
+                override_artist=track_info['artist'],
+                override_art=track_info.get('artwork')
+            )
         except Exception as exc:
-            bot.send_message(chat_id, f"{E_CROSS} {html.escape(audio_reason(exc))}", parse_mode="HTML")
+            try:
+                bot.send_message(chat_id, f"{E_CROSS} {audio_reason(exc)}", parse_mode="HTML")
+            except Exception:
+                pass
+        finally:
+            if song_path and os.path.exists(song_path):
+                try:
+                    os.remove(song_path)
+                except Exception:
+                    pass
 
     threading.Thread(target=do_download, daemon=True).start()
 
@@ -2349,93 +2372,6 @@ def soundcloud_link(raw):
         return None
 
 
-def library_key(value):
-    return " ".join(unicodedata.normalize("NFC", value).casefold().replace("ё", "е").split())
-
-
-def soundcloud_metadata(url):
-    response = requests.get("https://soundcloud.com/oembed", params={"format": "json", "url": url},
-                            timeout=(2, 4), allow_redirects=False)
-    response.raise_for_status()
-    data = response.json()
-    artist = str(data.get("author_name") or "").strip()
-    title = str(data.get("title") or "").removesuffix(" by " + artist).strip()
-    return split_artist_title(title, artist) if artist and title else ("", "")
-
-
-def find_library_audio(root, artist, title):
-    from mutagen import File, MutagenError
-    expected = library_key(artist), library_key(title)
-    if not all(expected) or expected[0] == "artist":
-        return None
-    match = None
-    for folder, _, names in os.walk(root, followlinks=False):
-        for name in names:
-            stem, ext = os.path.splitext(name)
-            if ext.lower() not in (".mp3", ".m4a"):
-                continue
-            path = os.path.join(folder, name)
-            if os.path.islink(path) or not os.path.isfile(path):
-                continue
-            try:
-                if not 0 < os.path.getsize(path) < 50000000:
-                    continue
-                audio = File(path, easy=True)
-                if audio is None or not audio.info.length:
-                    continue
-                a, t = split_artist_title(stem, "")
-                tags = audio.tags or {}
-                key = library_key(tags.get("artist", [a])[0]), library_key(tags.get("title", [t])[0])
-            except (OSError, MutagenError, ValueError, IndexError, TypeError):
-                continue
-            if key == expected:
-                if match is not None:
-                    return None
-                match = path
-    return match
-
-
-def send_library_audio(chat_id, reply_id, url, track=None):
-    if chat_id != ADMIN_USER_ID:
-        return False
-    root = os.getenv("MUSIC_LIBRARY_DIR") or os.path.join(DATA_DIR, "music")
-    if not os.path.isdir(root):
-        return False
-    try:
-        artist, title = (track["artist"], track["title"]) if track else soundcloud_metadata(url)
-        path = find_library_audio(root, artist, title)
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        logging.warning("Music library lookup failed: %s", type(exc).__name__)
-        return False
-    if not path:
-        return False
-    with open(path, "rb") as audio:
-        bot.send_audio(chat_id, types.InputFile(audio, file_name=os.path.basename(path)),
-                       title=title, performer=artist, reply_to_message_id=reply_id,
-                       allow_sending_without_reply=True, timeout=120)
-    return True
-
-
-def deliver_soundcloud_audio(chat_id, reply_id, url, track=None):
-    try:
-        item = download_song_ytdlp(url)
-        if not item or not os.path.isfile(item.get("path") or ""):
-            raise AudioError("Источник не вернул аудиофайл.")
-    except Exception:
-        if send_library_audio(chat_id, reply_id, url, track):
-            return
-        raise
-    try:
-        send_downloaded_song(chat_id, reply_id, item, override_title=track.get("title") if track else None,
-                             override_artist=track.get("artist") if track else None,
-                             override_art=track.get("artwork") if track else None)
-    finally:
-        try:
-            os.remove(item["path"])
-        except OSError:
-            pass
-
-
 def detect_platform(url):
     u = url.lower()
     if "tiktok.com" in u:                      return "TikTok"
@@ -2579,16 +2515,31 @@ def process_link_download(message, raw_url, auto_shazam=False):
             return
 
         def sc_download():
+            song_path = None
             try:
-                deliver_soundcloud_audio(chat_id, message.message_id, url)
+                dl_res = download_song_ytdlp(url)
+                if not dl_res or not os.path.exists(dl_res['path']):
+                    safe_edit(f"{E_CROSS} Не удалось скачать трек с SoundCloud", chat_id, status_msg.message_id, parse_mode="HTML")
+                    return
+
+                song_path = dl_res['path']
+                safe_edit(f'{E_SEND} <i>Отправляю...</i>', chat_id, status_msg.message_id, parse_mode="HTML")
+                send_downloaded_song(chat_id, message.message_id, dl_res)
+                try:
+                    bot.delete_message(chat_id, status_msg.message_id)
+                except Exception:
+                    pass
             except Exception as exc:
+                markup = types.InlineKeyboardMarkup().add(
+                    types.InlineKeyboardButton("Открыть в SoundCloud", url=sc_url))
                 safe_edit(f"{E_CROSS} {html.escape(audio_reason(exc))}", chat_id,
-                          status_msg.message_id, parse_mode="HTML")
-                return
-            try:
-                bot.delete_message(chat_id, status_msg.message_id)
-            except Exception:
-                pass
+                          status_msg.message_id, parse_mode="HTML", reply_markup=markup)
+            finally:
+                if song_path and os.path.exists(song_path):
+                    try:
+                        os.remove(song_path)
+                    except Exception:
+                        pass
 
         threading.Thread(target=sc_download, daemon=True).start()
         return
@@ -2866,14 +2817,14 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[bot-v18] groups=%s all_group_messages=%s" %
+        print("[bot-v17] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot starting... [bot-v18] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("Bot starting... [bot-v17] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
     bot.telegram_request(bot.remove_webhook)
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()

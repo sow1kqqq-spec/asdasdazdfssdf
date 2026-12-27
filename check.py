@@ -177,7 +177,7 @@ with tempfile.TemporaryDirectory() as path:
             b.process_link_download(msg,url)
             fetch.assert_called_with(url)
             assert "DRM" in edit.call_args.args[0]
-            assert "reply_markup" not in edit.call_args.kwargs
+            assert edit.call_args.kwargs["reply_markup"].keyboard[0][0].url==url
         fetch.reset_mock()
         b.process_link_download(msg,"https://soundcloud.com/example/sets/album")
         fetch.assert_not_called()
@@ -191,25 +191,3 @@ with tempfile.TemporaryDirectory() as path:
             send.assert_called_once()
             assert not os.path.exists(testfile)
     print("SoundCloud link routing, errors and simulated delivery OK")
-
-    import subprocess
-    library=os.path.join(path,"music")
-    os.makedirs(library,exist_ok=True)
-    file=os.path.join(library,"sample.mp3")
-    subprocess.run([b.FFMPEG_PATH,"-loglevel","error","-f","lavfi","-i","anullsrc","-t","1",
-                    "-metadata","artist=Example","-metadata","title=Night",file],check=True)
-    api.send_audio.reset_mock()
-    with patch.dict(os.environ,MUSIC_LIBRARY_DIR=library),patch.object(b,"download_song_ytdlp",side_effect=b.AudioError("DRM")),patch.object(b.requests,"get") as meta:
-        meta.return_value.json.return_value={"title":"Night by Example","author_name":"Example"}
-        b.deliver_soundcloud_audio(owner.id,1,"https://on.soundcloud.com/Test")
-        api.send_audio.assert_called_once()
-        assert api.send_audio.call_args.kwargs["title"]=="Night"
-        assert not b.send_library_audio(-1,1,"url")
-        assert not b.send_library_audio(123,1,"url")
-        assert not b.find_library_audio(library,"Example","Night Remix")
-        assert not b.find_library_audio(library,"Other","Night")
-        b.deliver_soundcloud_audio(owner.id,1,"url",dict(artist="Example",title="Night"))
-        assert api.send_audio.call_count==2 and meta.call_count==1 and os.path.exists(file)
-        b.shutil.copyfile(file,os.path.join(library,"duplicate.mp3"))
-        assert not b.find_library_audio(library,"Example","Night")
-    print("Local library fallback, file preservation, exact matches and isolation OK")
