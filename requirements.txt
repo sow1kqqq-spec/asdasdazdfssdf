@@ -1,8 +1,11 @@
-pyTelegramBotAPI>=4.22.0
-requests>=2.31.0
-yt-dlp>=2024.10.7
-imageio-ffmpeg>=0.5.1
-shazamio>=0.7.0
+# Python 3.11+ | bot.py | CPython | Telegram Bot API
+pyTelegramBotAPI==4.29.1
+requests>=2.31,<3
+yt-dlp>=2025.10.22
+shazamio==0.8.1
+imageio-ffmpeg==0.6.0
+Pillow>=11.1,<13
+fonttools>=4.55
+regex>=2024.11.6
 pydub>=0.25.1
 audioop-lts; python_version >= '3.13'
-pillow

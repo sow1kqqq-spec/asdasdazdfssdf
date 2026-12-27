@@ -3,3 +3,9 @@ __pycache__/
 *.pyc
 .env
 storage_chat_id.txt
+
+data/
+cookies.txt
+users_db.json
+*.sqlite3*
+.env.*
