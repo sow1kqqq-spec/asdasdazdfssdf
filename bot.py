@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, wait
 import os
 import io
 import time
@@ -1546,6 +1547,78 @@ def matching_open_tracks(term):
     return tuple(hits)
 
 
+archive_pool = ThreadPoolExecutor(max_workers=6)
+archive_slots = threading.BoundedSemaphore(2)
+cc0_url = "https://creativecommons.org/publicdomain/zero/1.0/"
+
+
+def archive_files(identifier, words):
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,150}", identifier):
+        return []
+    response = requests.get("https://archive.org/metadata/" + identifier, timeout=(1.5, 3))
+    response.raise_for_status()
+    item = response.json()
+    meta = item["metadata"]
+    if meta.get("licenseurl") != cc0_url or meta.get("access-restricted-item") or item.get("is_dark"):
+        return []
+    hits = []
+    for file in item["files"]:
+        name = file.get("name", "")
+        if file.get("private") or not name.lower().endswith(".mp3") or ".." in name.split("/"):
+            continue
+        try:
+            if not (0 < int(file["size"]) <= 19000000 and 30 <= float(file["length"]) <= 3600):
+                continue
+        except (KeyError, ValueError, TypeError):
+            continue
+        artist = file.get("artist") or file.get("creator") or meta.get("creator") or ""
+        if isinstance(artist, list):
+            artist = ", ".join(map(str, artist))
+        title = file.get("title") or name.rsplit("/", 1)[-1][:-4]
+        label = search_key(f"{artist} {title}")
+        if not all(w in label for w in words) or {"preview", "sample", "teaser"} & set(search_key(name+" "+label).split()):
+            continue
+        url = "https://archive.org/download/" + identifier + "/" + quote(name, safe="/")
+        hits.append((label, search_key(title), artist, title, url))
+        if len(hits) == 20:
+            break
+    return hits
+
+
+@functools.lru_cache(maxsize=256)
+def archive_matches(term, minute):
+    words = term.split()[:12]
+    filters = " AND ".join(f'(title:"{w}" OR creator:"{w}")' for w in words)
+    query = f'mediatype:audio AND licenseurl:"{cc0_url}" AND format:"VBR MP3" AND subject:music AND {filters}'
+    response = requests.get("https://archive.org/advancedsearch.php",
+                            params={"q": query, "fl[]": "identifier", "rows": 3, "output": "json"},
+                            timeout=(1.5, 3))
+    response.raise_for_status()
+    jobs = [archive_pool.submit(archive_files, row["identifier"], words)
+            for row in response.json()["response"]["docs"][:3]]
+    done, pending = wait(jobs, timeout=2.6)
+    for job in pending:
+        job.cancel()
+    hits = {}
+    for job in jobs:
+        if job in done and not job.exception():
+            for row in job.result():
+                hits.setdefault(row[0], row)
+    return tuple(hits.values())[:20]
+
+
+def search_archive(term):
+    if len(term) < 3 or not archive_slots.acquire(blocking=False):
+        return ()
+    try:
+        return archive_matches(search_key(term), int(time.time() // 60))
+    except (requests.RequestException, ValueError, TypeError, KeyError):
+        logging.warning("Archive search unavailable")
+        return ()
+    finally:
+        archive_slots.release()
+
+
 def inline_audio_page(term, offset, owner):
     remote_offset = offset.startswith("open_")
     start = int(offset.split("_")[-1]) if re.fullmatch(r"(?:open_)?[0-9]{1,8}", offset) else 0
@@ -1553,6 +1626,8 @@ def inline_audio_page(term, offset, owner):
     if local_next or not term:
         return results, local_next
     matches = matching_open_tracks(term)
+    if not matches and not results and not offset:
+        matches = search_archive(term)
     cursor = start if remote_offset else 0
     for _, _, artist, title, url in matches[cursor:cursor+20-len(results)]:
         results.append(types.InlineQueryResultAudio(
@@ -2925,15 +3000,15 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[inline-audio-v6] groups=%s all_group_messages=%s" %
+        print("[inline-audio-v7] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot running... [inline-audio-v6] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
-    print("[inline-audio-v6] open_tracks=%d" % len(OPEN_TRACKS))
+    print("Bot running... [inline-audio-v7] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("[inline-audio-v7] open_tracks=%d" % len(OPEN_TRACKS))
     bot.remove_webhook()
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()

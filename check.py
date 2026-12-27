@@ -6,6 +6,8 @@ with tempfile.TemporaryDirectory() as path:
     os.environ.update(BOT_TOKEN="123456:offline", DATA_DIR=path)
     os.environ.pop("YOUTUBE_COOKIES_B64", None)
     import bot as b
+    archive_search=b.search_archive
+    b.search_archive=Mock(return_value=())
     api=b.bot=Mock()
     api.get_user_profile_photos.return_value=None
     owner=Obj(id=b.ADMIN_USER_ID)
@@ -197,3 +199,22 @@ with tempfile.TemporaryDirectory() as path:
         assert cursor and second_page and not {x.id for x in first_page}.intersection(x.id for x in second_page)
         assert not b.inline_audio_page("lida чсв","",918)[0]
     print("Automatic MP3 search OK",len(b.OPEN_TRACKS))
+
+    b.search_archive=archive_search
+    info={"metadata":{"licenseurl":b.cc0_url},"files":[
+        dict(name="Blue Piano.mp3",artist="Trio",title="Blue Piano",size="3000000",length="187"),
+        dict(name="Blue Piano preview.mp3",size="500000",length="31"),
+        dict(name="Blue Piano short.mp3",size="500000",length="12")]}
+    def archive_get(url, **kwargs):
+        response=Mock()
+        response.json.return_value=info if "/metadata/" in url else {"response":{"docs":[{"identifier":"test"}]}}
+        return response
+    with patch.object(b.requests,"get",side_effect=archive_get):
+        page,end=b.inline_audio_page("trio blue piano","",918)
+        assert len(page)==1 and not end and page[0].audio_url.endswith("/test/Blue%20Piano.mp3")
+        assert len(b.archive_files("test",["piano"]))==1
+        info["metadata"]["licenseurl"]=""
+        assert not b.archive_files("test",["piano"])
+    with patch.object(b.requests,"get",side_effect=b.requests.Timeout):
+        assert not b.search_archive("offline test")
+    print("Archive audio fallback OK")
