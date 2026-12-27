@@ -1611,6 +1611,7 @@ def store_channel_audio(audio):
         return post.audio.file_id
 
 
+@bot.edited_channel_post_handler(content_types=["audio"])
 @bot.channel_post_handler(content_types=["audio"])
 def index_channel_post(message):
     if getattr(message, "has_protected_content", False):
@@ -1618,7 +1619,8 @@ def index_channel_post(message):
     audio = message.audio
     tags = " — ".join(filter(None, (audio.performer, audio.title)))
     filename = os.path.splitext(audio.file_name or "")[0]
-    label = (tags or filename)[:300]
+    caption = (getattr(message, "caption", None) or "").strip()[:300]
+    label = (tags or filename or caption)[:300]
     if not search_key(label):
         return
     with channel_lock:
@@ -1628,8 +1630,8 @@ def index_channel_post(message):
             db.execute("INSERT OR REPLACE INTO channel_files VALUES(?,?,?)",
                        (message.chat.id, audio.file_unique_id, audio.file_id))
             db.execute("""INSERT INTO tracks VALUES(?,?,?,?) ON CONFLICT(uid)
-                         DO UPDATE SET audio=excluded.audio""",
-                       (audio.file_unique_id, audio.file_id, label, search_key(label+" "+filename)))
+                         DO UPDATE SET audio=excluded.audio, label=excluded.label, search=excluded.search""",
+                       (audio.file_unique_id, audio.file_id, label, search_key(" ".join((label, filename, caption)))))
 
 
 def index_sent_audio(sent, artist="", title="", open_url=None):
@@ -1728,7 +1730,7 @@ def matches_words(label, words):
     return all(" " + word in padded for word in words)
 
 
-def inline_tracks(query, offset, owner=0):
+def inline_tracks(query, offset, owner=0, *, channel_only=False):
     words = search_key(query).split()[:12]
     where = " AND ".join("instr(' ' || search, ' ' || ?)>0" for _ in words) or "1"
     with closing(sqlite3.connect(GROUP_DB)) as db:
@@ -1741,8 +1743,11 @@ def inline_tracks(query, offset, owner=0):
                 SELECT uid,audio,personal,row_number() OVER (
                     PARTITION BY uid ORDER BY personal DESC
                 ) AS position FROM available WHERE """+where+"""
-            ) SELECT uid,audio FROM matches WHERE position=1
-            ORDER BY personal DESC,uid LIMIT 21 OFFSET ?""", (owner,*words,offset)).fetchall()
+            ) SELECT m.uid,coalesce(c.audio,m.audio) FROM matches m
+            LEFT JOIN channel_files c ON c.uid=m.uid AND c.chat=?
+            WHERE m.position=1 AND (?=0 OR c.uid IS NOT NULL)
+            ORDER BY (c.uid IS NOT NULL) DESC,m.personal DESC,m.uid LIMIT 21 OFFSET ?""",
+            (None if channel_only else owner,*words,music_channel(),channel_only,offset)).fetchall()
     return [types.InlineQueryResultCachedAudio(hashlib.sha256(uid.encode()).hexdigest()[:32], audio)
             for uid, audio in rows[:20]], str(offset+20) if len(rows)>20 else ""
 
@@ -1952,7 +1957,10 @@ def inline_music(query):
     button = None
     if results and not check_user_subscription(owner):
         results, next_offset = [], ""
-        button = types.InlineQueryResultsButton("Проверить подписку", start_parameter="subscribe")
+        if music_channel() and (not offset or re.fullmatch(r"[0-9]{1,8}", offset)):
+            results, next_offset = inline_tracks(term, int(offset or 0), channel_only=True)
+        if not results and not offset:
+            button = types.InlineQueryResultsButton("Проверить подписку", start_parameter="subscribe")
     elif not results and not offset:
         label = "Нет совпадений · Как искать" if term else "Введи исполнителя или название трека"
         if lookup.get("found"):
@@ -3341,17 +3349,17 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[inline-audio-v13] groups=%s all_group_messages=%s" %
+        print("[inline-audio-v14] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot starting... [inline-audio-v13] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
-    print("[inline-audio-v13] open_tracks=%d" % len(OPEN_TRACKS))
+    print("Bot starting... [inline-audio-v14] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("[inline-audio-v14] open_tracks=%d" % len(OPEN_TRACKS))
     bot.telegram_request(bot.remove_webhook)
     setup_music_channel()
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()
-    bot.infinity_polling(timeout=30, long_polling_timeout=20, allowed_updates=["message", "channel_post", "callback_query", "my_chat_member", "inline_query"])
+    bot.infinity_polling(timeout=30, long_polling_timeout=20, allowed_updates=["message", "channel_post", "edited_channel_post", "callback_query", "my_chat_member", "inline_query"])

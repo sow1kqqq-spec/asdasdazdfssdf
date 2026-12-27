@@ -397,3 +397,28 @@ with tempfile.TemporaryDirectory() as path:
     api.get_chat_member.return_value.can_post_messages=True
     b.setup_music_channel()
     assert b.music_channel()==b.DEFAULT_MUSIC_CHANNEL
+
+    post=Obj(chat=channel,audio=recording("everyone","channel-result"),caption="Concert session")
+    b.index_channel_post(post)
+    post.caption="Live session"
+    b.index_channel_post(post)
+    assert not b.inline_tracks("concert session",0,channel_only=True)[0]
+    with patch.object(b,"check_user_subscription",return_value=False):
+        for who in (876,877):
+            b.inline_music(Obj(id="channel",query="live session",from_user=Obj(id=who),offset=""))
+            results=api.answer_inline_query.call_args.args[1]
+            assert len(results)==1 and json.loads(results[0].to_json())["audio_file_id"]=="channel-result"
+            assert api.answer_inline_query.call_args.kwargs["button"] is None
+        b.inline_music(Obj(id="empty",query="",from_user=Obj(id=881),offset=""))
+        visible={json.loads(r.to_json())["audio_file_id"] for r in api.answer_inline_query.call_args.args[1]}
+        assert "channel-result" in visible and "right" not in visible and "sample" not in visible
+    api.send_audio.side_effect=None
+    api.send_audio.reset_mock()
+    api.send_audio.return_value=Obj(audio=recording("opennew","channel-new"))
+    for who in (876,877):
+        b.index_sent_audio(Obj(chat=Obj(id=who,type="private"),audio=recording("opennew","orig")),open_url="https://example.invalid/opennew.mp3")
+        b.index_sent_audio(Obj(chat=Obj(id=who,type="private"),audio=recording("privateuser","privateid")))
+    api.send_audio.assert_called_once_with(channel.id,"orig",disable_notification=True,timeout=30)
+    assert shared_id("opennew")=="channel-new"
+    assert not b.inline_tracks("privateuser",0,channel_only=True)[0]
+    print("Non-admin channel posts, edits, public inline audio and private isolation OK")
