@@ -1,4 +1,3 @@
-from concurrent.futures import ThreadPoolExecutor, wait
 import os
 import unicodedata
 from itertools import islice
@@ -183,7 +182,6 @@ group_media_prompt_cache = {}
 desc_copy_cache = {}
 desc_cooldown_cache = {}
 
-STORAGE_FILE = os.path.join(DATA_DIR, "storage_chat_id.txt")
 USERS_FILE = os.path.join(DATA_DIR, "users_db.json")
 
 ADMIN_USER_ID = 6668784806
@@ -427,24 +425,6 @@ def schedule_delete(chat_id, message_id, delay=PROMPT_TTL):
     t.daemon = True
     t.start()
     return t
-
-
-def get_storage_chat_id():
-    if os.path.exists(STORAGE_FILE):
-        try:
-            with open(STORAGE_FILE, "r") as f:
-                return int(f.read().strip())
-        except Exception:
-            pass
-    return None
-
-
-def save_storage_chat_id(chat_id):
-    try:
-        with open(STORAGE_FILE, "w") as f:
-            f.write(str(chat_id))
-    except Exception:
-        pass
 
 
 def check_user_subscription(user_id):
@@ -1181,13 +1161,10 @@ def send_welcome(message):
         return
     if message.chat.type == "private":
         save_user(message.from_user.id)
-        save_storage_chat_id(message.chat.id)
         if not check_user_subscription(message.from_user.id):
             return send_subscription_required(message.chat.id)
     elif message.chat.type not in ("group", "supergroup"):
         return
-    if message.chat.type == "private" and message.text.split()[1:] == ["audio"]:
-        return audio_help(message)
     command = message.text.split()[0].split("@")[0].lower()
     send_screen(message.chat.id, command == "/help" or message.text.split()[1:] == ["help"])
 
@@ -1406,7 +1383,7 @@ def build_smart_search_plan(raw_query):
     return queries[:5]
 
 
-def _append_entry_to_tracks(entry, seen_labels, tracks, *, remember=True):
+def _append_entry_to_tracks(entry, seen_labels, tracks):
     if not entry:
         return
     raw_title = (entry.get('title') or '').strip()
@@ -1444,17 +1421,16 @@ def _append_entry_to_tracks(entry, seen_labels, tracks, *, remember=True):
             'artwork': thumbnail,
             'duration': duration
         }
-        if remember:
-            text_search_cache[t_id] = track_obj
+        text_search_cache[t_id] = track_obj
         tracks.append(track_obj)
 
 
-def search_soundcloud_tracks(query, limit=25, *, inline=False):
+def search_soundcloud_tracks(query, limit=25):
     tracks = []
     seen_labels = set()
     clean_q = clean_search_query(query) or query.strip()
     query_words = re.findall(r'[а-яёa-z0-9]+', clean_q.lower())
-    search_queries = [clean_q] if inline else build_smart_search_plan(clean_q)
+    search_queries = build_smart_search_plan(clean_q)
 
     ydl_opts = {
         'extract_flat': 'in_playlist',
@@ -1463,519 +1439,20 @@ def search_soundcloud_tracks(query, limit=25, *, inline=False):
         'no_warnings': True,
     }
 
-    if inline:
-        ydl_opts.update(socket_timeout=2, retries=0, extractor_retries=0, ignoreerrors=False)
-
     with YoutubeDL(ydl_opts) as ydl:
         for sq in search_queries:
             try:
-                info = ydl.extract_info(f"scsearch10:{sq}", download=False, process=not inline)
+                info = ydl.extract_info(f"scsearch10:{sq}", download=False)
                 entries = info.get('entries', []) if info else []
                 for entry in islice(entries, 10):
-                    _append_entry_to_tracks(entry, seen_labels, tracks, remember=not inline)
+                    _append_entry_to_tracks(entry, seen_labels, tracks)
             except Exception as e:
-                if inline:
-                    raise
                 print(f"[SoundCloud Search Error]: {e}")
             if len(tracks) >= limit:
                 break
 
     tracks.sort(key=lambda t: score_music_relevance(t, query_words), reverse=True)
     return tracks[:limit]
-
-
-with closing(sqlite3.connect(GROUP_DB)) as db, db:
-    db.execute("""CREATE TABLE IF NOT EXISTS tracks(
-        uid TEXT PRIMARY KEY, audio TEXT NOT NULL, label TEXT NOT NULL, search TEXT NOT NULL)""")
-
-
-def search_key(text):
-    return " ".join(regex.findall(r"[\p{L}\p{N}]+", unicodedata.normalize("NFC", text).casefold().replace("ё", "е")))
-
-
-with closing(sqlite3.connect(GROUP_DB)) as db, db:
-    db.execute("""CREATE TABLE IF NOT EXISTS personal_tracks(
-        owner INTEGER NOT NULL, uid TEXT NOT NULL, audio TEXT NOT NULL,
-        label TEXT NOT NULL, search TEXT NOT NULL, PRIMARY KEY(owner,uid))""")
-
-
-    db.execute("""CREATE TABLE IF NOT EXISTS open_downloads(
-        url TEXT PRIMARY KEY, uid TEXT NOT NULL)""")
-
-
-    db.create_function("normalized_label", 1, search_key)
-    for table in ("personal_tracks", "tracks"):
-        db.execute(f"""UPDATE {table} SET search=search || ' ' || normalized_label(label)
-                       WHERE instr(search,normalized_label(label))=0""")
-
-
-    db.execute("CREATE TABLE IF NOT EXISTS music_channel (slot INTEGER PRIMARY KEY CHECK(slot=1), chat INTEGER NOT NULL)")
-    db.execute("""CREATE TABLE IF NOT EXISTS channel_files(
-        chat INTEGER NOT NULL, uid TEXT NOT NULL, audio TEXT NOT NULL,
-        PRIMARY KEY(chat,uid))""")
-
-
-DEFAULT_MUSIC_CHANNEL = -1005746132019
-channel_lock = threading.Lock()
-
-
-active_music_channel = None
-
-
-def music_channel():
-    return active_music_channel
-
-
-def check_music_channel(chat_id):
-    try:
-        channel = bot.get_chat(chat_id)
-        admin = bot.get_chat_member(chat_id, ADMIN_USER_ID)
-        member = bot.get_chat_member(chat_id, BOT_ID)
-    except Exception as exc:
-        logging.warning("Music channel check failed: %s", type(exc).__name__)
-        return "Не удалось проверить канал. Добавь бота администратором и повтори команду."
-    if channel.type != "channel" or channel.username or channel.has_protected_content:
-        return "Нужен закрытый канал без защиты контента."
-    if admin.status not in ("creator", "administrator") or not getattr(member, "can_post_messages", False):
-        return "Нужны права администратора канала у тебя и право публикации у бота."
-    return None
-
-
-def setup_music_channel():
-    global active_music_channel
-    active_music_channel = None
-    with closing(sqlite3.connect(GROUP_DB)) as db:
-        row = db.execute("SELECT chat FROM music_channel WHERE slot=1").fetchone()
-    chat_id = row[0] if row else DEFAULT_MUSIC_CHANNEL
-    if not chat_id:
-        print("[music] disabled")
-        return
-    error = check_music_channel(chat_id)
-    if error:
-        logging.warning("[music] %s /musicchannel on", error)
-        return
-    with channel_lock, closing(sqlite3.connect(GROUP_DB)) as db, db:
-        db.execute("INSERT OR IGNORE INTO music_channel VALUES(1,?)", (chat_id,))
-    active_music_channel = chat_id
-    print("[music] channel ready")
-
-
-@bot.message_handler(commands=["musicchannel"])
-def configure_music_channel(message):
-    global active_music_channel
-    if message.chat.type != "private" or message.from_user.id != ADMIN_USER_ID or not addressed_to_us(message.text):
-        return
-    args = message.text.split()
-    if args[1:] == ["off"]:
-        with channel_lock, closing(sqlite3.connect(GROUP_DB)) as db, db:
-            db.execute("INSERT OR REPLACE INTO music_channel VALUES(1,0)")
-            active_music_channel = None
-        return bot.reply_to(message, "Канал отключён. Ранее добавленные треки остались в поиске.")
-    if args[1:] == ["on"]:
-        chat_id = DEFAULT_MUSIC_CHANNEL
-    else:
-        origin = getattr(message.reply_to_message, "forward_origin", None)
-        if getattr(origin, "type", None) != "channel":
-            current = music_channel()
-            status = f"Подключён канал {current}." if current else "Канал не подключён."
-            return bot.reply_to(message, status + " Подключить настроенный канал — /musicchannel on. "
-                "Чтобы сменить канал, ответь /musicchannel на пересланный пост. "
-                "Все новые аудиопосты доступны через @. Отключение — /musicchannel off.")
-        chat_id = origin.chat.id
-    error = check_music_channel(chat_id)
-    if error:
-        return bot.reply_to(message, error)
-    with channel_lock, closing(sqlite3.connect(GROUP_DB)) as db, db:
-        db.execute("INSERT OR REPLACE INTO music_channel VALUES(1,?)", (chat_id,))
-        active_music_channel = chat_id
-    bot.reply_to(message, "Канал подключён. Все новые аудиопосты доступны пользователям через @. "
-                 "Для удаления из общего поиска перешли трек и ответь /deltrack.")
-
-
-def store_channel_audio(audio):
-    with channel_lock:
-        chat_id = music_channel()
-        if chat_id is None:
-            return audio.file_id
-        with closing(sqlite3.connect(GROUP_DB)) as db:
-            row = db.execute("SELECT audio FROM channel_files WHERE chat=? AND uid=?",
-                             (chat_id, audio.file_unique_id)).fetchone()
-        if row:
-            return row[0]
-        post = bot.send_audio(chat_id, audio.file_id, disable_notification=True, timeout=30)
-        if not post.audio or post.audio.file_unique_id != audio.file_unique_id:
-            raise ValueError("Unexpected channel audio")
-        with closing(sqlite3.connect(GROUP_DB)) as db, db:
-            db.execute("INSERT OR REPLACE INTO channel_files VALUES(?,?,?)",
-                       (chat_id, audio.file_unique_id, post.audio.file_id))
-        return post.audio.file_id
-
-
-@bot.edited_channel_post_handler(content_types=["audio"])
-@bot.channel_post_handler(content_types=["audio"])
-def index_channel_post(message):
-    if getattr(message, "has_protected_content", False):
-        return
-    audio = message.audio
-    tags = " — ".join(filter(None, (audio.performer, audio.title)))
-    filename = os.path.splitext(audio.file_name or "")[0]
-    caption = (getattr(message, "caption", None) or "").strip()[:300]
-    label = (tags or filename or caption)[:300]
-    if not search_key(label):
-        return
-    with channel_lock:
-        if message.chat.id != music_channel():
-            return
-        with closing(sqlite3.connect(GROUP_DB)) as db, db:
-            db.execute("INSERT OR REPLACE INTO channel_files VALUES(?,?,?)",
-                       (message.chat.id, audio.file_unique_id, audio.file_id))
-            db.execute("""INSERT INTO tracks VALUES(?,?,?,?) ON CONFLICT(uid)
-                         DO UPDATE SET audio=excluded.audio, label=excluded.label, search=excluded.search""",
-                       (audio.file_unique_id, audio.file_id, label, search_key(" ".join((label, filename, caption)))))
-
-
-def index_sent_audio(sent, artist="", title="", open_url=None):
-    try:
-        chat = getattr(sent, "chat", None)
-        audio = getattr(sent, "audio", None)
-        if not chat or chat.type != "private" or not audio or getattr(sent, "has_protected_content", False):
-            return
-        artist = artist or audio.performer or ""
-        title = title or audio.title or os.path.splitext(getattr(audio, "file_name", "") or "")[0]
-        label = " — ".join(filter(None, (artist, title)))[:300]
-        if not search_key(label) or not audio.file_id or not audio.file_unique_id:
-            return
-        uid = audio.file_unique_id
-        file_id = audio.file_id
-        if open_url:
-            try:
-                file_id = store_channel_audio(audio)
-            except Exception as exc:
-                logging.warning("Open audio channel copy failed: %s", type(exc).__name__)
-        values = (uid, file_id, label, search_key(label))
-        with closing(sqlite3.connect(GROUP_DB)) as db, db:
-            if open_url:
-                db.execute("""INSERT INTO tracks VALUES(?,?,?,?) ON CONFLICT(uid)
-                            DO UPDATE SET audio=excluded.audio""", values)
-                db.execute("INSERT OR REPLACE INTO open_downloads VALUES(?,?)", (open_url, uid))
-            else:
-                db.execute("""INSERT INTO personal_tracks VALUES(?,?,?,?,?) ON CONFLICT(owner,uid)
-                            DO UPDATE SET audio=excluded.audio""", (chat.id, *values))
-    except Exception:
-        logging.exception("Could not index delivered audio")
-
-
-def audio_help(message):
-    return bot.send_message(message.chat.id,
-        f"Введи @{bot.user.username} и название или исполнителя. "
-        "Выбери запись, чтобы отправить её в чат как аудио. "
-        "Скачанные в личке треки сохраняются в твоём поиске. Чтобы убрать трек, ответь на него /unsave. "
-        "Записи из открытого каталога доступны всем. "
-        "Если песни нет, попробуй другое написание.",
-        reply_markup=types.InlineKeyboardMarkup().add(
-            types.InlineKeyboardButton("Выбрать чат", switch_inline_query="")))
-
-
-@bot.message_handler(commands=["addtrack", "deltrack", "save", "unsave"])
-def manage_track(message):
-    if message.chat.type != "private" or not addressed_to_us(message.text):
-        return
-    owner = message.from_user.id
-    parts = message.text.split(maxsplit=1)
-    command = parts[0].split("@")[0].lower()
-    shared = command in ("/addtrack", "/deltrack")
-    if shared and owner != ADMIN_USER_ID:
-        return bot.reply_to(message, "Общий каталог доступен владельцу. Для личной коллекции используй /save.")
-    audio = getattr(message.reply_to_message, "audio", None)
-    if not audio:
-        return bot.reply_to(message, "Ответь командой на трек, отправленный как музыка.")
-    uid = audio.file_unique_id
-    markup = None
-    with closing(sqlite3.connect(GROUP_DB)) as db, db:
-        if command in ("/deltrack", "/unsave"):
-            if shared:
-                cursor = db.execute("DELETE FROM tracks WHERE uid=?", (uid,))
-                db.execute("DELETE FROM open_downloads WHERE uid=?", (uid,))
-            else:
-                cursor = db.execute("DELETE FROM personal_tracks WHERE owner=? AND uid=?", (owner,uid))
-            reply = "Трек удалён из коллекции." if cursor.rowcount else "В этой коллекции трека нет."
-        else:
-            tags = " — ".join(filter(None, (audio.performer, audio.title)))
-            filename = os.path.splitext(getattr(audio, "file_name", None) or "")[0]
-            label = (parts[1] if len(parts)>1 else tags or filename).strip()[:300]
-            if not search_key(label):
-                return bot.reply_to(message, f"Укажи название после {command}.")
-            file_id = audio.file_id
-            if shared:
-                if getattr(message.reply_to_message, "has_protected_content", False):
-                    return bot.reply_to(message, "У этой записи включена защита контента.")
-                try:
-                    file_id = store_channel_audio(audio)
-                except Exception as exc:
-                    logging.warning("Music channel upload failed: %s", type(exc).__name__)
-                    return bot.reply_to(message, "Не удалось сохранить трек в канале. Проверь права бота.")
-            values = (uid, file_id, label, search_key(" ".join((label, tags, filename))))
-            if shared:
-                db.execute("INSERT OR REPLACE INTO tracks VALUES(?,?,?,?)", values)
-            else:
-                db.execute("INSERT OR REPLACE INTO personal_tracks VALUES(?,?,?,?,?)", (owner,*values))
-            reply = ("Добавлено в общий поиск · " if shared else "Сохранено только для тебя · ") + label
-            markup = types.InlineKeyboardMarkup().add(
-                types.InlineKeyboardButton("Выбрать чат", switch_inline_query=label[:120]))
-    bot.reply_to(message, reply, reply_markup=markup)
-
-
-def matches_words(label, words):
-    padded = " " + label
-    return all(" " + word in padded for word in words)
-
-
-def inline_tracks(query, offset, owner=0, *, channel_only=False):
-    words = search_key(query).split()[:12]
-    where = " AND ".join("instr(' ' || search, ' ' || ?)>0" for _ in words) or "1"
-    with closing(sqlite3.connect(GROUP_DB)) as db:
-        rows = db.execute("""
-            WITH available AS (
-                SELECT uid,audio,search,1 AS personal FROM personal_tracks WHERE owner=?
-                UNION ALL
-                SELECT uid,audio,search,0 FROM tracks
-            ), matches AS (
-                SELECT uid,audio,personal,row_number() OVER (
-                    PARTITION BY uid ORDER BY personal DESC
-                ) AS position FROM available WHERE """+where+"""
-            ) SELECT m.uid,coalesce(c.audio,m.audio) FROM matches m
-            LEFT JOIN channel_files c ON c.uid=m.uid AND c.chat=?
-            WHERE m.position=1 AND (?=0 OR c.uid IS NOT NULL)
-            ORDER BY (c.uid IS NOT NULL) DESC,m.personal DESC,m.uid LIMIT 21 OFFSET ?""",
-            (None if channel_only else owner,*words,music_channel(),channel_only,offset)).fetchall()
-    return [types.InlineQueryResultCachedAudio(hashlib.sha256(uid.encode()).hexdigest()[:32], audio)
-            for uid, audio in rows[:20]], str(offset+20) if len(rows)>20 else ""
-
-
-def load_open_tracks():
-    path = os.path.join(ASSETS, "open_tracks.json")
-    try:
-        with open(path, encoding="utf-8") as file:
-            catalog = json.load(file)
-        root = catalog["source"] + catalog["revision"] + "/"
-        tracks = []
-        for name in catalog["paths"]:
-            label = name.split("/", 1)[1][:-4]
-            artist, sep, title = label.partition(" - ")
-            if not sep or not title:
-                artist, title = "", label
-            url = root + quote(name, safe="/")
-            tracks.append((search_key(label), search_key(title), artist, title, url))
-        return tracks
-    except (OSError, ValueError, KeyError, IndexError):
-        logging.exception("Open audio catalog unavailable")
-        return []
-
-
-OPEN_TRACKS = load_open_tracks()
-
-
-@functools.lru_cache(maxsize=128)
-def matching_open_tracks(term):
-    words = term.split()[:12]
-    if not words:
-        return ()
-    hits = [row for row in OPEN_TRACKS if matches_words(row[0], words)]
-    hits.sort(key=lambda row: (row[0]!=term and row[1]!=term,
-                              not row[1].startswith(term), not row[0].startswith(term),
-                              sum(w not in row[0].split() for w in words), len(row[0]), row[0]))
-    return tuple(hits)
-
-
-archive_pool = ThreadPoolExecutor(max_workers=6)
-archive_slots = threading.BoundedSemaphore(2)
-cc0_url = "https://creativecommons.org/publicdomain/zero/1.0/"
-
-
-def archive_files(identifier, words):
-    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,150}", identifier):
-        return []
-    response = requests.get("https://archive.org/metadata/" + identifier, timeout=(1.5, 3))
-    response.raise_for_status()
-    item = response.json()
-    meta = item["metadata"]
-    if meta.get("licenseurl") != cc0_url or meta.get("access-restricted-item") or item.get("is_dark"):
-        return []
-    hits = []
-    for file in item["files"]:
-        name = file.get("name", "")
-        if file.get("private") or not name.lower().endswith(".mp3") or ".." in name.split("/"):
-            continue
-        try:
-            if not (0 < int(file["size"]) <= 19000000 and 30 <= float(file["length"]) <= 3600):
-                continue
-        except (KeyError, ValueError, TypeError):
-            continue
-        artist = file.get("artist") or file.get("creator") or meta.get("creator") or ""
-        if isinstance(artist, list):
-            artist = ", ".join(map(str, artist))
-        title = file.get("title") or name.rsplit("/", 1)[-1][:-4]
-        label = search_key(f"{artist} {title}")
-        if not matches_words(label, words) or {"preview", "sample", "teaser"} & set(search_key(name+" "+label).split()):
-            continue
-        url = "https://archive.org/download/" + identifier + "/" + quote(name, safe="/")
-        hits.append((label, search_key(title), artist, title, url))
-        if len(hits) == 20:
-            break
-    return hits
-
-
-@functools.lru_cache(maxsize=256)
-def archive_matches(term, minute):
-    words = term.split()[:12]
-    filters = " AND ".join(f'(title:"{w}" OR creator:"{w}")' for w in words)
-    query = f'mediatype:audio AND licenseurl:"{cc0_url}" AND format:"VBR MP3" AND subject:music AND {filters}'
-    response = requests.get("https://archive.org/advancedsearch.php",
-                            params={"q": query, "fl[]": "identifier", "rows": 3, "output": "json"},
-                            timeout=(1.5, 3))
-    response.raise_for_status()
-    jobs = [archive_pool.submit(archive_files, row["identifier"], words)
-            for row in response.json()["response"]["docs"][:3]]
-    done, pending = wait(jobs, timeout=2.6)
-    for job in pending:
-        job.cancel()
-    hits = {}
-    for job in jobs:
-        if job in done and not job.exception():
-            for row in job.result():
-                hits.setdefault(row[0], row)
-    return tuple(hits.values())[:20]
-
-
-def search_archive(term):
-    if len(term) < 3 or not archive_slots.acquire(blocking=False):
-        return ()
-    try:
-        return archive_matches(search_key(term), int(time.time() // 60))
-    except (requests.RequestException, ValueError, TypeError, KeyError):
-        logging.warning("Archive search unavailable")
-        return ()
-    finally:
-        archive_slots.release()
-
-
-inline_search_pool = ThreadPoolExecutor(max_workers=3)
-inline_search_slots = threading.BoundedSemaphore(3)
-
-
-@functools.lru_cache(maxsize=256)
-def soundcloud_labels(term, minute):
-    tracks = search_soundcloud_tracks(term, 10, inline=True)
-    words = term.split()
-    labels = {}
-    for track in tracks:
-        if not track["artist"] or not track["title"]:
-            continue
-        label = search_key(f"{track['artist']} {track['title']}")
-        tokens = label.split()
-        if all(any(token.startswith(word) or
-                   (len(word) >= 5 and regex.fullmatch(f"(?:{regex.escape(word)}){{e<=1}}", token))
-                   for token in tokens) for word in words):
-            labels[label] = None
-    return tuple(labels)
-
-
-def start_inline_search(term):
-    if not inline_search_slots.acquire(blocking=False):
-        return None
-    try:
-        job = inline_search_pool.submit(soundcloud_labels, term, int(time.time() // 60))
-    except RuntimeError:
-        inline_search_slots.release()
-        return None
-    job.add_done_callback(lambda _: inline_search_slots.release())
-    return job
-
-
-def audio_for_labels(labels, owner):
-    with closing(sqlite3.connect(GROUP_DB)) as db:
-        rows = db.execute("""
-            SELECT uid,audio,label FROM personal_tracks WHERE owner=?
-            UNION ALL SELECT uid,audio,label FROM tracks
-        """, (owner,))
-        available = {}
-        for uid, audio, label in rows:
-            key = search_key(label)
-            if key in labels:
-                available.setdefault(key, (uid, audio))
-    results = []
-    for key in labels:
-        if key in available:
-            uid, audio = available[key]
-            results.append(types.InlineQueryResultCachedAudio(hashlib.sha256(uid.encode()).hexdigest()[:32], audio))
-    return results
-
-
-def inline_audio_page(term, offset, owner, *, lookup=None):
-    remote_offset = offset.startswith("open_")
-    start = int(offset.split("_")[-1]) if re.fullmatch(r"(?:open_)?[0-9]{1,8}", offset) else 0
-    results, local_next = ([], "") if remote_offset else inline_tracks(term, start, owner)
-    if local_next or not term:
-        return results, local_next
-    matches = matching_open_tracks(term)
-    if not matches and not results and not offset:
-        job = start_inline_search(term) if lookup is not None and len(term) >= 3 else None
-        deadline = time.monotonic() + 6
-        matches = search_archive(term)
-        if job is not None and not matches:
-            try:
-                labels = job.result(timeout=max(0, deadline - time.monotonic()))
-                lookup["found"] = bool(labels)
-                results = audio_for_labels(labels, owner) if labels else []
-            except TimeoutError:
-                lookup["pending"] = True
-            except Exception as exc:
-                logging.warning("Inline metadata search: %s", type(exc).__name__)
-                lookup["unavailable"] = True
-        elif job is None and lookup is not None and len(term) >= 3:
-            lookup["unavailable"] = True
-    if matches:
-        with closing(sqlite3.connect(GROUP_DB)) as db:
-            cached = {row[0] for row in db.execute("SELECT url FROM open_downloads")}
-        matches = [row for row in matches if row[4] not in cached]
-    cursor = start if remote_offset else 0
-    for _, _, artist, title, url in matches[cursor:cursor+20-len(results)]:
-        results.append(types.InlineQueryResultAudio(
-            id="open_"+hashlib.sha256(url.encode()).hexdigest()[:32],
-            audio_url=url, title=title[:128], performer=artist[:128] or None))
-        cursor += 1
-    return results, f"open_{cursor}" if cursor < len(matches) else ""
-
-
-@bot.inline_handler(func=lambda query: True)
-def inline_music(query):
-    term = search_key(query.query)[:180].strip()
-    offset = query.offset or ""
-    owner = query.from_user.id
-    lookup = {}
-    results, next_offset = inline_audio_page(term, offset, owner, lookup=lookup)
-    button = None
-    if results and not check_user_subscription(owner):
-        results, next_offset = [], ""
-        if music_channel() and (not offset or re.fullmatch(r"[0-9]{1,8}", offset)):
-            results, next_offset = inline_tracks(term, int(offset or 0), channel_only=True)
-        if not results and not offset:
-            button = types.InlineQueryResultsButton("Проверить подписку", start_parameter="subscribe")
-    elif not results and not offset:
-        label = "Нет совпадений · Как искать" if term else "Введи исполнителя или название трека"
-        if lookup.get("found"):
-            label = "В SoundCloud есть совпадения, но аудиофайл недоступен"
-        elif lookup.get("pending"):
-            label = "Поиск ещё идёт · Повтори запрос через несколько секунд"
-        elif lookup.get("unavailable"):
-            label = "SoundCloud временно недоступен · Повтори поиск"
-        button = types.InlineQueryResultsButton(label, start_parameter="audio")
-    try:
-        bot.answer_inline_query(query.id, results, cache_time=0, is_personal=True,
-                                next_offset=next_offset, button=button)
-    except apihelper.ApiTelegramException as exc:
-        logging.warning("Inline audio: %s", exc.error_code)
-
 
 
 class MoreButton(types.InlineKeyboardButton):
@@ -2021,21 +1498,6 @@ def build_search_keyboard(session_id, page=0, per_page=9):
     return markup
 
 
-def open_choices(query, fallback=False):
-    term = search_key(query)
-    rows = matching_open_tracks(term)[:9]
-    if not rows and fallback:
-        rows = search_archive(term)[:9]
-    choices = []
-    for _, _, artist, title, url in rows:
-        key = "cc0_" + hashlib.sha256(url.encode()).hexdigest()[:20]
-        display = " — ".join(filter(None, (artist, title)))
-        choice = dict(id=key, title=title, artist=artist, display=display,
-                      duration=0, open_url=url)
-        text_search_cache[key] = choice
-        choices.append(choice)
-    return choices
-
 
 def show_track_selection(message, query_text, status_msg=None, owner_id=None):
     chat_id = message.chat.id
@@ -2053,10 +1515,6 @@ def show_track_selection(message, query_text, status_msg=None, owner_id=None):
             except Exception as e:
                 print(f"[Search timeout]: {e}")
                 tracks = []
-            if message.chat.type == "private":
-                tracks = list(tracks or [])
-                choices = open_choices(query_text, fallback=not tracks)
-                tracks[3:3] = choices
             if not tracks:
                 safe_edit(f"{E_CROSS} Ничего не найдено", chat_id, status_msg.message_id, parse_mode="HTML")
                 return
@@ -2145,12 +1603,6 @@ def handle_picked_track(call):
     def do_download():
         song_path = None
         try:
-            if "open_url" in track_info:
-                sent = bot.send_audio(chat_id, track_info["open_url"], title=track_info["title"],
-                                      performer=track_info["artist"] or None, timeout=60,
-                                      reply_to_message_id=reply_target, allow_sending_without_reply=True)
-                index_sent_audio(sent, track_info["artist"], track_info["title"], track_info["open_url"])
-                return
             dl_res = download_song_ytdlp(track_info['url'])
             if not dl_res or not os.path.exists(dl_res['path']):
                 bot.send_message(chat_id, f"{E_CROSS} Не удалось скачать трек", parse_mode="HTML", reply_to_message_id=reply_target)
@@ -2189,7 +1641,9 @@ def audio_reason(exc):
         return str(exc)
     text = str(exc).casefold()
     if "drm" in text:
-        return "Трек защищён DRM. Скачать его нельзя. Открой исходную ссылку для прослушивания."
+        return "Источник сообщил о DRM. Получить аудиофайл по этой ссылке не удалось."
+    if "unsupported url" in text or "too many redirects" in text:
+        return "Не удалось открыть ссылку. Пришли полный адрес страницы трека."
     if "403" in text or "401" in text or "private" in text or "login" in text:
         return "Источник ограничил доступ к треку."
     if "429" in text or "too many requests" in text:
@@ -2340,9 +1794,7 @@ def send_downloaded_song(chat_id, reply_to_message_id, dl_res, override_title=No
 
         def _try(label, fn):
             try:
-                sent = fn()
-                if label != "document":
-                    index_sent_audio(sent, performer if performer != "Artist" else "", title)
+                fn()
                 print(f"[send ok] {label}")
                 return True
             except Exception as e:
@@ -2591,13 +2043,6 @@ def handle_direct_media(message):
         return
 
     is_private = message.chat.type == 'private'
-    caption_command = ((message.caption or "").split() or [""])[0].split("@")[0].lower()
-    if is_private and message.audio and caption_command in ("/save", "/unsave", "/addtrack", "/deltrack"):
-        import copy
-        command = copy.copy(message)
-        command.text = message.caption
-        command.reply_to_message = message
-        return manage_track(command)
     if is_private:
         save_user(message.from_user.id)
         if not check_user_subscription(message.from_user.id):
@@ -2912,12 +2357,27 @@ def download_via_ytdlp(url, output_template):
         }
 
 
+def soundcloud_link(raw):
+    try:
+        parsed = urlparse(raw.strip().rstrip(".,!?:;)]}»”"))
+        if parsed.scheme not in ("http", "https") or parsed.username is not None or parsed.port is not None:
+            return None
+        host = parsed.hostname
+        if host not in ("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com", "on.soundcloud.com", "snd.sc"):
+            return None
+        if host in ("www.soundcloud.com", "m.soundcloud.com"):
+            host = "soundcloud.com"
+        return parsed._replace(scheme="https", netloc=host, fragment="").geturl()
+    except ValueError:
+        return None
+
+
 def detect_platform(url):
     u = url.lower()
     if "tiktok.com" in u:                      return "TikTok"
     if "instagram.com" in u:                   return "Instagram"
     if "pinterest" in u or "pin.it" in u:      return "Pinterest"
-    if "soundcloud.com" in u or "snd.sc" in u: return "SoundCloud"
+    if soundcloud_link(url): return "SoundCloud"
     if "youtube.com" in u or "youtu.be" in u:  return "YouTube"
     if "twitter.com" in u or "x.com" in u:     return "Twitter/X"
     if "tenor.com" in u:                       return "Tenor"
@@ -3042,7 +2502,14 @@ def process_link_download(message, raw_url, auto_shazam=False):
     requester_id = message.from_user.id if message.from_user else 0
     platform = detect_platform(url)
 
-    if ("soundcloud.com" in url.lower() or "snd.sc" in url.lower()) and not auto_shazam:
+    sc_url = soundcloud_link(url)
+    if sc_url and not auto_shazam:
+        url = sc_url
+        parsed = urlparse(url)
+        parts = parsed.path.strip("/").split("/")
+        if not parts[0] or (parsed.hostname == "soundcloud.com" and
+                            (len(parts) < 2 or parts[1] == "sets" or parts[0] in ("discover","search","stream"))):
+            return safe_reply(message, "Пришли ссылку на отдельный трек SoundCloud.")
         status_msg = safe_reply(message, f'{E_DL} <i>Скачиваю с SoundCloud...</i>', parse_mode="HTML")
         if not status_msg:
             return
@@ -3063,7 +2530,10 @@ def process_link_download(message, raw_url, auto_shazam=False):
                 except Exception:
                     pass
             except Exception as exc:
-                safe_edit(f"{E_CROSS} {audio_reason(exc)}", chat_id, status_msg.message_id, parse_mode="HTML")
+                markup = types.InlineKeyboardMarkup().add(
+                    types.InlineKeyboardButton("Открыть в SoundCloud", url=sc_url))
+                safe_edit(f"{E_CROSS} {html.escape(audio_reason(exc))}", chat_id,
+                          status_msg.message_id, parse_mode="HTML", reply_markup=markup)
             finally:
                 if song_path and os.path.exists(song_path):
                     try:
@@ -3220,7 +2690,6 @@ def process_link_download(message, raw_url, auto_shazam=False):
                             reply_to_message_id=message.message_id,
                             timeout=120
                         )
-                        index_sent_audio(sent_msg)
                     elif ext in ["mp4", "mkv", "mov", "webm"]:
                         markup = make_shazam_markup(file_path)
                         sent_msg = bot.send_video(chat_id, f, reply_markup=markup, reply_to_message_id=message.message_id, timeout=120)
@@ -3273,7 +2742,6 @@ def handle_all_text(message):
     is_private = message.chat.type == 'private'
     if is_private:
         save_user(message.from_user.id)
-    save_storage_chat_id(chat_id)
 
     url_match = re.search(r'https?://\S+', text)
     has_search_prefix = bool(re.match(
@@ -3349,17 +2817,15 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[inline-audio-v14] groups=%s all_group_messages=%s" %
+        print("[bot-v15] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot starting... [inline-audio-v14] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
-    print("[inline-audio-v14] open_tracks=%d" % len(OPEN_TRACKS))
+    print("Bot starting... [bot-v15] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
     bot.telegram_request(bot.remove_webhook)
-    setup_music_channel()
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()
-    bot.infinity_polling(timeout=30, long_polling_timeout=20, allowed_updates=["message", "channel_post", "edited_channel_post", "callback_query", "my_chat_member", "inline_query"])
+    bot.infinity_polling(timeout=30, long_polling_timeout=20, allowed_updates=["message", "callback_query", "my_chat_member"])
