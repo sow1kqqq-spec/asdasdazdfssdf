@@ -76,21 +76,28 @@ with tempfile.TemporaryDirectory() as path:
     assert b.inline_tracks("вечер",0)[0]
     print("Audio OK")
     b.inline_music(Obj(id="empty",query="",from_user=owner,offset=""))
-    assert not api.answer_inline_query.call_args.args[1] and api.answer_inline_query.call_args.kwargs["button"]
-    with patch.object(b,"inline_lookup",return_value=[]), patch.object(b,"check_user_subscription",return_value=False):
+    assert json.loads(api.answer_inline_query.call_args.args[1][0].to_json())["type"]=="audio"
+    with patch.object(b,"check_user_subscription",return_value=False):
         b.inline_music(Obj(id="blocked",query="вечер",from_user=Obj(id=55),offset=""))
         assert not api.answer_inline_query.call_args.args[1]
         assert api.answer_inline_query.call_args.kwargs["button"].start_parameter=="subscribe"
-    with patch.object(b.requests,"get") as get:
-        get.return_value.json.return_value={"results":[dict(artistName="Lida",trackName="ЧСВ",trackViewUrl="https://music.apple.com/ru/album/example",trackTimeMillis=120000)]}
-        b.inline_music(Obj(id="match",query="lida - чсв",from_user=owner,offset=""))
+    private_audio=Obj(file_unique_id="unique2",file_id="telegram_file_2",title="ЧСВ",performer="Lida")
+    saved=Obj(chat=Obj(id=123,type="private"),from_user=Obj(id=123),message_id=11,
+              audio=private_audio,caption="/save",video=None,video_note=None,voice=None,document=None)
+    b.handle_direct_media(saved)
+    with patch.object(b,"check_user_subscription",return_value=True), patch.object(b.requests,"get",side_effect=AssertionError("external lookup")):
+        b.inline_music(Obj(id="match",query="lida - чсв",from_user=saved.from_user,offset=""))
         entry=json.loads(api.answer_inline_query.call_args.args[1][0].to_json())
-        assert entry["title"]=="Lida — ЧСВ" and "2:00" in entry["description"]
-        assert get.call_args.kwargs["params"]["term"]=="lida чсв"
-        b.catalog_matches.cache_clear()
-    with patch.object(b,"inline_lookup",return_value=[]):
-        b.inline_music(Obj(id="none",query="пустой результат",from_user=owner,offset=""))
+        assert entry["type"]=="audio" and entry["audio_file_id"]=="telegram_file_2"
+        assert not entry.get("input_message_content") and not entry.get("url")
+        assert api.answer_inline_query.call_args.kwargs["is_personal"]
+        b.inline_music(Obj(id="none",query="lida - чсв",from_user=owner,offset=""))
         assert api.answer_inline_query.call_args.args[1]==[]
+        assert api.answer_inline_query.call_args.kwargs["button"].start_parameter=="audio"
+        saved.caption="/unsave"
+        b.handle_direct_media(saved)
+        assert not b.inline_tracks("чсв",0,123)[0]
+    print("Audio-only inline OK")
     b.handle_all_text(Obj(via_bot=Obj(id=b.BOT_ID)))
     with patch("builtins.open",side_effect=FileNotFoundError):
         b.send_screen(1,True)
@@ -170,3 +177,12 @@ with tempfile.TemporaryDirectory() as path:
     b.setup_intro()
     api.set_my_description.assert_called_once_with(description=b.INTRO_TEXT)
     print("Intro OK")
+    with b.closing(b.sqlite3.connect(b.GROUP_DB)) as db, db:
+        db.executemany("INSERT INTO tracks VALUES(?,?,?,?)",[(f"page{i}",f"test{i}","Page","page") for i in range(22)])
+        db.execute("INSERT INTO personal_tracks VALUES(?,?,?,?,?)",(123,"page1","personal","Page","page"))
+    first_page,next_page=b.inline_tracks("page",0,123)
+    last_page,end=b.inline_tracks("page",int(next_page),123)
+    ids=[json.loads(entry.to_json())["audio_file_id"] for entry in first_page+last_page]
+    assert len(first_page)==20 and len(last_page)==2 and not end
+    assert ids[0]=="personal" and len(set(ids))==22 and "test1" not in ids
+    print("Pagination and deduplication OK")

@@ -1136,6 +1136,8 @@ def send_welcome(message):
             return send_subscription_required(message.chat.id)
     elif message.chat.type not in ("group", "supergroup"):
         return
+    if message.chat.type == "private" and message.text.split()[1:] == ["audio"]:
+        return audio_help(message)
     command = message.text.split()[0].split("@")[0].lower()
     send_screen(message.chat.id, command == "/help" or message.text.split()[1:] == ["help"])
 
@@ -1435,122 +1437,96 @@ def search_key(text):
     return " ".join(regex.findall(r"[\p{L}\p{N}]+", text.casefold().replace("ё", "е")))
 
 
-@bot.message_handler(commands=["addtrack", "deltrack"])
+with closing(sqlite3.connect(GROUP_DB)) as db, db:
+    db.execute("""CREATE TABLE IF NOT EXISTS personal_tracks(
+        owner INTEGER NOT NULL, uid TEXT NOT NULL, audio TEXT NOT NULL,
+        label TEXT NOT NULL, search TEXT NOT NULL, PRIMARY KEY(owner,uid))""")
+
+
+def audio_help(message):
+    return bot.send_message(message.chat.id,
+        "Отправь мне полный трек как музыку с подписью /save или ответь /save на аудио в этом чате. "
+        "Можно указать имя для поиска, например /save Исполнитель — Название.\n\n"
+        "Ввести в чате: @" + bot.user.username + " название. Нажми на трек, чтобы отправить аудио. "
+        "Твои сохранённые треки видны в поиске только тебе. Для удаления ответь /unsave на аудио.")
+
+
+@bot.message_handler(commands=["addtrack", "deltrack", "save", "unsave"])
 def manage_track(message):
-    if message.chat.type != "private" or message.from_user.id != ADMIN_USER_ID:
+    if message.chat.type != "private" or not addressed_to_us(message.text):
         return
+    owner = message.from_user.id
+    parts = message.text.split(maxsplit=1)
+    command = parts[0].split("@")[0].lower()
+    shared = command in ("/addtrack", "/deltrack")
+    if shared and owner != ADMIN_USER_ID:
+        return bot.reply_to(message, "Общий каталог доступен владельцу. Для личной коллекции используй /save.")
     audio = getattr(message.reply_to_message, "audio", None)
     if not audio:
-        return bot.reply_to(message, "Ответь командой на аудиофайл в этом чате.")
-    parts = message.text.split(maxsplit=1)
+        return bot.reply_to(message, "Ответь командой на трек, отправленный как музыка.")
+    uid = audio.file_unique_id
+    markup = None
     with closing(sqlite3.connect(GROUP_DB)) as db, db:
-        if parts[0].split("@")[0].lower() == "/deltrack":
-            db.execute("DELETE FROM tracks WHERE uid=?", (audio.file_unique_id,))
-            reply = "Трек убран из поиска."
+        if command in ("/deltrack", "/unsave"):
+            if shared:
+                cursor = db.execute("DELETE FROM tracks WHERE uid=?", (uid,))
+            else:
+                cursor = db.execute("DELETE FROM personal_tracks WHERE owner=? AND uid=?", (owner,uid))
+            reply = "Трек удалён из коллекции." if cursor.rowcount else "В этой коллекции трека нет."
         else:
-            label = parts[1] if len(parts)>1 else " — ".join(filter(None, (audio.performer, audio.title)))
-            label = label or audio.file_name or ""
+            tags = " — ".join(filter(None, (audio.performer, audio.title)))
+            filename = os.path.splitext(getattr(audio, "file_name", None) or "")[0]
+            label = (parts[1] if len(parts)>1 else tags or filename).strip()[:300]
             if not search_key(label):
-                return bot.reply_to(message, "Укажи название после /addtrack.")
-            db.execute("INSERT OR REPLACE INTO tracks VALUES(?,?,?,?)",
-                       (audio.file_unique_id, audio.file_id, label[:300], search_key(label[:300])))
-            reply = "Добавлено в общий поиск · " + label[:300]
-    bot.reply_to(message, reply)
+                return bot.reply_to(message, f"Укажи название после {command}.")
+            values = (uid, audio.file_id, label, search_key(" ".join((label, tags, filename))))
+            if shared:
+                db.execute("INSERT OR REPLACE INTO tracks VALUES(?,?,?,?)", values)
+            else:
+                db.execute("INSERT OR REPLACE INTO personal_tracks VALUES(?,?,?,?,?)", (owner,*values))
+            reply = ("Добавлено в общий поиск · " if shared else "Сохранено только для тебя · ") + label
+            markup = types.InlineKeyboardMarkup().add(
+                types.InlineKeyboardButton("Выбрать чат", switch_inline_query=label[:120]))
+    bot.reply_to(message, reply, reply_markup=markup)
 
 
-def inline_tracks(query, offset):
+def inline_tracks(query, offset, owner=0):
     words = search_key(query).split()[:12]
-    if not words:
-        return [], ""
-    where = " AND ".join("instr(search,?)>0" for _ in words)
+    where = " AND ".join("instr(search,?)>0" for _ in words) or "1"
     with closing(sqlite3.connect(GROUP_DB)) as db:
-        rows = db.execute("SELECT uid,audio FROM tracks WHERE "+where+
-                          " ORDER BY label,uid LIMIT 21 OFFSET ?", (*words, offset)).fetchall()
+        rows = db.execute("""
+            WITH available AS (
+                SELECT uid,audio,search,1 AS personal FROM personal_tracks WHERE owner=?
+                UNION ALL
+                SELECT uid,audio,search,0 FROM tracks
+            ), matches AS (
+                SELECT uid,audio,personal,row_number() OVER (
+                    PARTITION BY uid ORDER BY personal DESC
+                ) AS position FROM available WHERE """+where+"""
+            ) SELECT uid,audio FROM matches WHERE position=1
+            ORDER BY personal DESC,uid LIMIT 21 OFFSET ?""", (owner,*words,offset)).fetchall()
     return [types.InlineQueryResultCachedAudio(hashlib.sha256(uid.encode()).hexdigest()[:32], audio)
             for uid, audio in rows[:20]], str(offset+20) if len(rows)>20 else ""
-
-
-@functools.lru_cache(maxsize=256)
-def catalog_matches(term, bucket):
-    response = requests.get("https://itunes.apple.com/search", params={
-        "term": term, "country": "RU", "entity": "song", "limit": 20,
-    }, timeout=(1.5, 2.5))
-    response.raise_for_status()
-    rows = []
-    seen = set()
-    for item in response.json().get("results", []):
-        url = item.get("trackViewUrl", "")
-        if urlparse(url).hostname not in ("music.apple.com", "itunes.apple.com") or not url.startswith("https://"):
-            continue
-        artist, title = item.get("artistName"), item.get("trackName")
-        if not artist or not title:
-            continue
-        key = search_key(artist+" "+title)
-        if key in seen:
-            continue
-        seen.add(key)
-        seconds = int(item.get("trackTimeMillis") or 0)//1000
-        cover = item.get("artworkUrl100") or ""
-        rows.append((artist, title, seconds, url, cover if cover.startswith("https://") else None))
-    return rows
-
-
-def public_track_results(term):
-    results = []
-    for artist, title, seconds, url, cover in catalog_matches(term, int(time.monotonic()//300)):
-        duration = f" · {seconds//60}:{seconds%60:02d}" if seconds else ""
-        label = f"{artist} — {title}"
-        results.append(types.InlineQueryResultArticle(
-            "link_"+hashlib.sha256(url.encode()).hexdigest()[:32], label[:120],
-            types.InputTextMessageContent(f"{label}\n{url}"),
-            description="Apple Music · Ссылка"+duration, thumbnail_url=cover,
-            reply_markup=types.InlineKeyboardMarkup().add(
-                types.InlineKeyboardButton("Открыть в Apple Music", url=url))))
-    return results
-
-
-_inline_pool = ThreadPoolExecutor(max_workers=4)
-_inline_slots = threading.BoundedSemaphore(6)
-
-
-def inline_lookup(term):
-    if not _inline_slots.acquire(blocking=False):
-        return []
-    try:
-        job = _inline_pool.submit(public_track_results, term)
-    except RuntimeError:
-        _inline_slots.release()
-        return []
-    job.add_done_callback(lambda _: _inline_slots.release())
-    try:
-        return job.result(timeout=4.5)
-    except Exception as exc:
-        logging.warning("Inline metadata: %s", type(exc).__name__)
-        return []
 
 
 @bot.inline_handler(func=lambda query: True)
 def inline_music(query):
     term = search_key(query.query)[:180].strip()
     offset = int(query.offset) if re.fullmatch(r"[0-9]{1,8}", query.offset or "") else 0
-    results, next_offset, button = [], "", None
-    if len(term) < 2:
-        button = types.InlineQueryResultsButton("Введи исполнителя или название трека", start_parameter="help")
-    else:
-        results, next_offset = inline_tracks(term, offset)
-        if results and not check_user_subscription(query.from_user.id):
-            results, next_offset = [], ""
-            button = types.InlineQueryResultsButton("Подписка для отправки аудио", start_parameter="subscribe")
-        if not offset and not results:
-            results = inline_lookup(term)
-            if not results and not button:
-                button = types.InlineQueryResultsButton("Нет результатов · Как искать", start_parameter="help")
+    owner = query.from_user.id
+    results, next_offset = inline_tracks(term, offset, owner)
+    button = None
+    if results and not check_user_subscription(owner):
+        results, next_offset = [], ""
+        button = types.InlineQueryResultsButton("Проверить подписку", start_parameter="subscribe")
+    elif not results and not offset:
+        label = "Трека нет · Добавить аудио" if term else "Добавить музыку для отправки в чат"
+        button = types.InlineQueryResultsButton(label, start_parameter="audio")
     try:
-        bot.answer_inline_query(query.id, results, cache_time=10 if results else 1,
-                                is_personal=True, next_offset=next_offset, button=button)
+        bot.answer_inline_query(query.id, results, cache_time=0, is_personal=True,
+                                next_offset=next_offset, button=button)
     except apihelper.ApiTelegramException as exc:
-        logging.warning("Inline response: %s", exc.error_code)
-
+        logging.warning("Inline audio: %s", exc.error_code)
 
 
 class MoreButton(types.InlineKeyboardButton):
@@ -2138,7 +2114,8 @@ def handle_direct_media(message):
         return
 
     is_private = message.chat.type == 'private'
-    if is_private and message.from_user.id == ADMIN_USER_ID and message.audio and (message.caption or "").split(" ", 1)[0] in ("/addtrack", "/deltrack"):
+    caption_command = ((message.caption or "").split() or [""])[0].split("@")[0].lower()
+    if is_private and message.audio and caption_command in ("/save", "/unsave", "/addtrack", "/deltrack"):
         import copy
         command = copy.copy(message)
         command.text = message.caption
@@ -2894,14 +2871,14 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[groups-v4] groups=%s all_group_messages=%s" %
+        print("[inline-audio-v5] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot running... [groups-v4] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("Bot running... [inline-audio-v5] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
     bot.remove_webhook()
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()
