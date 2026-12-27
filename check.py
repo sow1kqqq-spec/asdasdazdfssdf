@@ -6,6 +6,8 @@ with tempfile.TemporaryDirectory() as path:
     os.environ.update(BOT_TOKEN="123456:offline", DATA_DIR=path)
     os.environ.pop("YOUTUBE_COOKIES_B64", None)
     import bot as b
+    real_search=b.search_soundcloud_tracks
+    b.search_soundcloud_tracks=Mock(return_value=[])
     archive_search=b.search_archive
     b.search_archive=Mock(return_value=())
     api=b.bot=Mock()
@@ -243,3 +245,28 @@ with tempfile.TemporaryDirectory() as path:
         page,end=b.inline_audio_page("komiku ambiant shock","",account)
         assert len(page)==1 and json.loads(page[0].to_json())["audio_file_id"]=="shared1"
     print("Shared open audio and deduplication OK")
+
+    b.search_soundcloud_tracks=real_search
+    b.soundcloud_labels.cache_clear()
+    assert b.search_key("звездои"+chr(774))==b.search_key("звездой")
+    with patch.object(b,"YoutubeDL") as client, patch.object(b,"search_archive",return_value=()), patch.object(b,"check_user_subscription",return_value=True):
+        extract=client.return_value.__enter__.return_value.extract_info
+        extract.return_value={"entries":[dict(title="Blue Piano",uploader="Trio",duration=180,url="https://soundcloud.com/test/blue")]}
+        with b.closing(b.sqlite3.connect(b.GROUP_DB)) as db,db:
+            db.execute("INSERT INTO personal_tracks VALUES(?,?,?,?,?)",(912,"blueid","bluefile","Trio — Blue Piano","trio blue piano"))
+        def run_inline(user):
+            b.inline_music(Obj(id="meta",query="trio blue pianoo",from_user=Obj(id=user),offset=""))
+            return api.answer_inline_query.call_args.args[1]
+        before=len(b.text_search_cache)
+        hit=run_inline(912)
+        assert len(hit)==1 and json.loads(hit[0].to_json())["audio_file_id"]=="bluefile"
+        assert not run_inline(913)
+        assert "SoundCloud" in api.answer_inline_query.call_args.kwargs["button"].text
+        assert len(b.text_search_cache)==before
+        assert extract.call_args.args[0]=="scsearch10:trio blue pianoo"
+        assert extract.call_args.kwargs==dict(download=False,process=False)
+        extract.side_effect=RuntimeError("offline")
+        b.soundcloud_labels.cache_clear()
+        assert not run_inline(912)
+        assert "недоступен" in api.answer_inline_query.call_args.kwargs["button"].text
+    print("SoundCloud metadata, private matching, NFC and failure handling OK")

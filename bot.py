@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, wait
 import os
+import unicodedata
+from itertools import islice
 import io
 import time
 import json
@@ -1357,7 +1359,7 @@ def build_smart_search_plan(raw_query):
     return queries[:5]
 
 
-def _append_entry_to_tracks(entry, seen_labels, tracks):
+def _append_entry_to_tracks(entry, seen_labels, tracks, *, remember=True):
     if not entry:
         return
     raw_title = (entry.get('title') or '').strip()
@@ -1395,16 +1397,17 @@ def _append_entry_to_tracks(entry, seen_labels, tracks):
             'artwork': thumbnail,
             'duration': duration
         }
-        text_search_cache[t_id] = track_obj
+        if remember:
+            text_search_cache[t_id] = track_obj
         tracks.append(track_obj)
 
 
-def search_youtube_tracks(query, limit=25):
+def search_soundcloud_tracks(query, limit=25, *, inline=False):
     tracks = []
     seen_labels = set()
     clean_q = clean_search_query(query) or query.strip()
     query_words = re.findall(r'[а-яёa-z0-9]+', clean_q.lower())
-    search_queries = build_smart_search_plan(clean_q)
+    search_queries = [clean_q] if inline else build_smart_search_plan(clean_q)
 
     ydl_opts = {
         'extract_flat': 'in_playlist',
@@ -1413,14 +1416,19 @@ def search_youtube_tracks(query, limit=25):
         'no_warnings': True,
     }
 
+    if inline:
+        ydl_opts.update(socket_timeout=2, retries=0, extractor_retries=0, ignoreerrors=False)
+
     with YoutubeDL(ydl_opts) as ydl:
         for sq in search_queries:
             try:
-                info = ydl.extract_info(f"scsearch10:{sq}", download=False)
+                info = ydl.extract_info(f"scsearch10:{sq}", download=False, process=not inline)
                 entries = info.get('entries', []) if info else []
-                for entry in entries:
-                    _append_entry_to_tracks(entry, seen_labels, tracks)
+                for entry in islice(entries, 10):
+                    _append_entry_to_tracks(entry, seen_labels, tracks, remember=not inline)
             except Exception as e:
+                if inline:
+                    raise
                 print(f"[SoundCloud Search Error]: {e}")
             if len(tracks) >= limit:
                 break
@@ -1435,7 +1443,7 @@ with closing(sqlite3.connect(GROUP_DB)) as db, db:
 
 
 def search_key(text):
-    return " ".join(regex.findall(r"[\p{L}\p{N}]+", text.casefold().replace("ё", "е")))
+    return " ".join(regex.findall(r"[\p{L}\p{N}]+", unicodedata.normalize("NFC", text).casefold().replace("ё", "е")))
 
 
 with closing(sqlite3.connect(GROUP_DB)) as db, db:
@@ -1446,6 +1454,12 @@ with closing(sqlite3.connect(GROUP_DB)) as db, db:
 
     db.execute("""CREATE TABLE IF NOT EXISTS open_downloads(
         url TEXT PRIMARY KEY, uid TEXT NOT NULL)""")
+
+
+    db.create_function("normalized_label", 1, search_key)
+    for table in ("personal_tracks", "tracks"):
+        db.execute(f"""UPDATE {table} SET search=search || ' ' || normalized_label(label)
+                       WHERE instr(search,normalized_label(label))=0""")
 
 
 def index_sent_audio(sent, artist="", title="", open_url=None):
@@ -1650,7 +1664,49 @@ def search_archive(term):
         archive_slots.release()
 
 
-def inline_audio_page(term, offset, owner):
+inline_search_pool = ThreadPoolExecutor(max_workers=3)
+inline_search_slots = threading.BoundedSemaphore(3)
+
+
+@functools.lru_cache(maxsize=256)
+def soundcloud_labels(term, minute):
+    tracks = search_soundcloud_tracks(term, 10, inline=True)
+    return tuple(dict.fromkeys(search_key(f"{t['artist']} {t['title']}") for t in tracks
+                               if t["artist"] and t["title"]))
+
+
+def start_inline_search(term):
+    if not inline_search_slots.acquire(blocking=False):
+        return None
+    try:
+        job = inline_search_pool.submit(soundcloud_labels, term, int(time.time() // 60))
+    except RuntimeError:
+        inline_search_slots.release()
+        return None
+    job.add_done_callback(lambda _: inline_search_slots.release())
+    return job
+
+
+def audio_for_labels(labels, owner):
+    with closing(sqlite3.connect(GROUP_DB)) as db:
+        rows = db.execute("""
+            SELECT uid,audio,label FROM personal_tracks WHERE owner=?
+            UNION ALL SELECT uid,audio,label FROM tracks
+        """, (owner,))
+        available = {}
+        for uid, audio, label in rows:
+            key = search_key(label)
+            if key in labels:
+                available.setdefault(key, (uid, audio))
+    results = []
+    for key in labels:
+        if key in available:
+            uid, audio = available[key]
+            results.append(types.InlineQueryResultCachedAudio(hashlib.sha256(uid.encode()).hexdigest()[:32], audio))
+    return results
+
+
+def inline_audio_page(term, offset, owner, *, lookup=None):
     remote_offset = offset.startswith("open_")
     start = int(offset.split("_")[-1]) if re.fullmatch(r"(?:open_)?[0-9]{1,8}", offset) else 0
     results, local_next = ([], "") if remote_offset else inline_tracks(term, start, owner)
@@ -1658,7 +1714,21 @@ def inline_audio_page(term, offset, owner):
         return results, local_next
     matches = matching_open_tracks(term)
     if not matches and not results and not offset:
+        job = start_inline_search(term) if lookup is not None and len(term) >= 3 else None
+        deadline = time.monotonic() + 6
         matches = search_archive(term)
+        if job is not None and not matches:
+            try:
+                labels = job.result(timeout=max(0, deadline - time.monotonic()))
+                lookup["found"] = bool(labels)
+                results = audio_for_labels(labels, owner) if labels else []
+            except TimeoutError:
+                lookup["pending"] = True
+            except Exception as exc:
+                logging.warning("Inline metadata search: %s", type(exc).__name__)
+                lookup["unavailable"] = True
+        elif job is None and lookup is not None and len(term) >= 3:
+            lookup["unavailable"] = True
     if matches:
         with closing(sqlite3.connect(GROUP_DB)) as db:
             cached = {row[0] for row in db.execute("SELECT url FROM open_downloads")}
@@ -1677,13 +1747,20 @@ def inline_music(query):
     term = search_key(query.query)[:180].strip()
     offset = query.offset or ""
     owner = query.from_user.id
-    results, next_offset = inline_audio_page(term, offset, owner)
+    lookup = {}
+    results, next_offset = inline_audio_page(term, offset, owner, lookup=lookup)
     button = None
     if results and not check_user_subscription(owner):
         results, next_offset = [], ""
         button = types.InlineQueryResultsButton("Проверить подписку", start_parameter="subscribe")
     elif not results and not offset:
         label = "Нет совпадений · Как искать" if term else "Введи исполнителя или название трека"
+        if lookup.get("found"):
+            label = "В SoundCloud есть совпадения, но аудиофайл недоступен"
+        elif lookup.get("pending"):
+            label = "Поиск ещё идёт · Повтори запрос через несколько секунд"
+        elif lookup.get("unavailable"):
+            label = "SoundCloud временно недоступен · Повтори поиск"
         button = types.InlineQueryResultsButton(label, start_parameter="audio")
     try:
         bot.answer_inline_query(query.id, results, cache_time=2, is_personal=True,
@@ -1762,7 +1839,7 @@ def show_track_selection(message, query_text, status_msg=None, owner_id=None):
 
     def do_search():
         try:
-            fut = _search_outer_pool.submit(search_youtube_tracks, query_text, 25)
+            fut = _search_outer_pool.submit(search_soundcloud_tracks, query_text, 25)
             try:
                 tracks = fut.result(timeout=60)
             except Exception as e:
@@ -3064,15 +3141,15 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[inline-audio-v8] groups=%s all_group_messages=%s" %
+        print("[inline-audio-v9] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot running... [inline-audio-v8] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
-    print("[inline-audio-v8] open_tracks=%d" % len(OPEN_TRACKS))
+    print("Bot running... [inline-audio-v9] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("[inline-audio-v9] open_tracks=%d" % len(OPEN_TRACKS))
     bot.remove_webhook()
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()
