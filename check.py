@@ -65,7 +65,21 @@ with tempfile.TemporaryDirectory() as path:
     ydl.prepare_filename.return_value=os.path.join(b.DOWNLOAD_DIR,"unknown.ogg")
     item=b._finalize_downloaded_audio(ydl,dict(title="Test",requested_downloads=[dict(filepath=src)]))
     assert item["path"]==src
+    delivered=Obj(chat=Obj(id=1,type="private"),audio=Obj(file_unique_id="autouid",file_id="auto1",
+                  title="Test",performer="Tester"))
+    api.send_audio.return_value=delivered
     b.send_downloaded_song(1,2,item)
+    assert b.inline_tracks("test",0,1)[0] and not b.inline_tracks("test",0,2)[0]
+    delivered.audio.file_id="auto2"
+    b.index_sent_audio(delivered)
+    auto_rows=b.inline_tracks("test",0,1)[0]
+    assert len(auto_rows)==1 and json.loads(auto_rows[0].to_json())["audio_file_id"]=="auto2"
+    b.manage_track(Obj(chat=delivered.chat,from_user=Obj(id=1),text="/unsave",reply_to_message=delivered))
+    assert not b.inline_tracks("test",0,1)[0]
+    b.index_sent_audio(Obj(chat=group,audio=delivered.audio))
+    b.index_sent_audio(Obj(chat=delivered.chat,audio=delivered.audio,has_protected_content=True))
+    assert not b.inline_tracks("test",0,group.id)[0] and not b.inline_tracks("test",0,1)[0]
+    print("Private auto-index, isolation, refresh and removal OK")
     api.send_audio.assert_called_once()
     assert os.path.exists(src) and not os.path.exists(src[:-4]+"_clean.mp3")
     assert "ограничил" in b.audio_reason(Exception("403"))
@@ -218,3 +232,14 @@ with tempfile.TemporaryDirectory() as path:
     with patch.object(b.requests,"get",side_effect=b.requests.Timeout):
         assert not b.search_archive("offline test")
     print("Archive audio fallback OK")
+
+    choice=b.open_choices("Komiku Ambiant Shock")[0]
+    delivered.audio=Obj(file_unique_id="publicuid",file_id="shared1",title=choice["title"],performer=choice["artist"])
+    call=Obj(id="pick",data="pick:"+choice["id"]+":1",from_user=Obj(id=1),
+             message=Obj(chat=delivered.chat,message_id=88,reply_to_message=None))
+    with patch.object(b,"check_user_subscription",return_value=True), patch.object(b.threading,"Thread",side_effect=lambda target,daemon:Obj(start=target)):
+        b.handle_picked_track(call)
+    for account in (1,2):
+        page,end=b.inline_audio_page("komiku ambiant shock","",account)
+        assert len(page)==1 and json.loads(page[0].to_json())["audio_file_id"]=="shared1"
+    print("Shared open audio and deduplication OK")

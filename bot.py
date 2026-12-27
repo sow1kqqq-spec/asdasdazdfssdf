@@ -1444,11 +1444,41 @@ with closing(sqlite3.connect(GROUP_DB)) as db, db:
         label TEXT NOT NULL, search TEXT NOT NULL, PRIMARY KEY(owner,uid))""")
 
 
+    db.execute("""CREATE TABLE IF NOT EXISTS open_downloads(
+        url TEXT PRIMARY KEY, uid TEXT NOT NULL)""")
+
+
+def index_sent_audio(sent, artist="", title="", open_url=None):
+    try:
+        chat = getattr(sent, "chat", None)
+        audio = getattr(sent, "audio", None)
+        if not chat or chat.type != "private" or not audio or getattr(sent, "has_protected_content", False):
+            return
+        artist = artist or audio.performer or ""
+        title = title or audio.title or os.path.splitext(getattr(audio, "file_name", "") or "")[0]
+        label = " — ".join(filter(None, (artist, title)))[:300]
+        if not search_key(label) or not audio.file_id or not audio.file_unique_id:
+            return
+        uid = audio.file_unique_id
+        values = (uid, audio.file_id, label, search_key(label))
+        with closing(sqlite3.connect(GROUP_DB)) as db, db:
+            if open_url:
+                db.execute("""INSERT INTO tracks VALUES(?,?,?,?) ON CONFLICT(uid)
+                            DO UPDATE SET audio=excluded.audio""", values)
+                db.execute("INSERT OR REPLACE INTO open_downloads VALUES(?,?)", (open_url, uid))
+            else:
+                db.execute("""INSERT INTO personal_tracks VALUES(?,?,?,?,?) ON CONFLICT(owner,uid)
+                            DO UPDATE SET audio=excluded.audio""", (chat.id, *values))
+    except Exception:
+        logging.exception("Could not index delivered audio")
+
+
 def audio_help(message):
     return bot.send_message(message.chat.id,
         f"Введи @{bot.user.username} и название или исполнителя, например Komiku. "
         "Выбери запись, чтобы отправить её в чат как аудио. "
-        "Поиск работает по открытому каталогу и сохранённым трекам. "
+        "Скачанные в личке треки сохраняются в твоём поиске. Чтобы убрать трек, ответь на него /unsave. "
+        "Записи из открытого каталога доступны всем. "
         "Если песни нет, попробуй другое написание.",
         reply_markup=types.InlineKeyboardMarkup().add(
             types.InlineKeyboardButton("Выбрать чат", switch_inline_query="Komiku")))
@@ -1473,6 +1503,7 @@ def manage_track(message):
         if command in ("/deltrack", "/unsave"):
             if shared:
                 cursor = db.execute("DELETE FROM tracks WHERE uid=?", (uid,))
+                db.execute("DELETE FROM open_downloads WHERE uid=?", (uid,))
             else:
                 cursor = db.execute("DELETE FROM personal_tracks WHERE owner=? AND uid=?", (owner,uid))
             reply = "Трек удалён из коллекции." if cursor.rowcount else "В этой коллекции трека нет."
@@ -1628,6 +1659,10 @@ def inline_audio_page(term, offset, owner):
     matches = matching_open_tracks(term)
     if not matches and not results and not offset:
         matches = search_archive(term)
+    if matches:
+        with closing(sqlite3.connect(GROUP_DB)) as db:
+            cached = {row[0] for row in db.execute("SELECT url FROM open_downloads")}
+        matches = [row for row in matches if row[4] not in cached]
     cursor = start if remote_offset else 0
     for _, _, artist, title, url in matches[cursor:cursor+20-len(results)]:
         results.append(types.InlineQueryResultAudio(
@@ -1701,6 +1736,22 @@ def build_search_keyboard(session_id, page=0, per_page=9):
     return markup
 
 
+def open_choices(query, fallback=False):
+    term = search_key(query)
+    rows = matching_open_tracks(term)[:9]
+    if not rows and fallback:
+        rows = search_archive(term)[:9]
+    choices = []
+    for _, _, artist, title, url in rows:
+        key = "cc0_" + hashlib.sha256(url.encode()).hexdigest()[:20]
+        display = " — ".join(filter(None, (artist, title)))
+        choice = dict(id=key, title=title, artist=artist, display=display,
+                      duration=0, open_url=url)
+        text_search_cache[key] = choice
+        choices.append(choice)
+    return choices
+
+
 def show_track_selection(message, query_text, status_msg=None, owner_id=None):
     chat_id = message.chat.id
     user_id = owner_id if owner_id is not None else (message.from_user.id if message.from_user else 0)
@@ -1717,6 +1768,10 @@ def show_track_selection(message, query_text, status_msg=None, owner_id=None):
             except Exception as e:
                 print(f"[Search timeout]: {e}")
                 tracks = []
+            if message.chat.type == "private":
+                tracks = list(tracks or [])
+                choices = open_choices(query_text, fallback=not tracks)
+                tracks[3:3] = choices
             if not tracks:
                 safe_edit(f"{E_CROSS} Ничего не найдено", chat_id, status_msg.message_id, parse_mode="HTML")
                 return
@@ -1805,6 +1860,12 @@ def handle_picked_track(call):
     def do_download():
         song_path = None
         try:
+            if "open_url" in track_info:
+                sent = bot.send_audio(chat_id, track_info["open_url"], title=track_info["title"],
+                                      performer=track_info["artist"] or None, timeout=60,
+                                      reply_to_message_id=reply_target, allow_sending_without_reply=True)
+                index_sent_audio(sent, track_info["artist"], track_info["title"], track_info["open_url"])
+                return
             dl_res = download_song_ytdlp(track_info['url'])
             if not dl_res or not os.path.exists(dl_res['path']):
                 bot.send_message(chat_id, f"{E_CROSS} Не удалось скачать трек", parse_mode="HTML", reply_to_message_id=reply_target)
@@ -1994,7 +2055,9 @@ def send_downloaded_song(chat_id, reply_to_message_id, dl_res, override_title=No
 
         def _try(label, fn):
             try:
-                fn()
+                sent = fn()
+                if label != "document":
+                    index_sent_audio(sent, performer if performer != "Artist" else "", title)
                 print(f"[send ok] {label}")
                 return True
             except Exception as e:
@@ -2003,7 +2066,7 @@ def send_downloaded_song(chat_id, reply_to_message_id, dl_res, override_title=No
 
         def v_full():
             with open(clean_path, "rb") as f:
-                bot.send_audio(chat_id, types.InputFile(f, file_name=fname),
+                return bot.send_audio(chat_id, types.InputFile(f, file_name=fname),
                                title=title, performer=performer,
                                caption=f"вот ваш найденный трек! Приятного прослушивания {E_WAVE}",
                                parse_mode="HTML",
@@ -2013,14 +2076,14 @@ def send_downloaded_song(chat_id, reply_to_message_id, dl_res, override_title=No
 
         def v_no_caption():
             with open(clean_path, "rb") as f:
-                bot.send_audio(chat_id, types.InputFile(f, file_name=fname),
+                return bot.send_audio(chat_id, types.InputFile(f, file_name=fname),
                                title=title, performer=performer,
                                reply_to_message_id=reply_to_message_id,
                                allow_sending_without_reply=True, timeout=120)
 
         def v_bare():
             with open(clean_path, "rb") as f:
-                bot.send_audio(chat_id, types.InputFile(f, file_name=fname),
+                return bot.send_audio(chat_id, types.InputFile(f, file_name=fname),
                                reply_to_message_id=reply_to_message_id,
                                allow_sending_without_reply=True, timeout=120)
 
@@ -2872,6 +2935,7 @@ def process_link_download(message, raw_url, auto_shazam=False):
                             reply_to_message_id=message.message_id,
                             timeout=120
                         )
+                        index_sent_audio(sent_msg)
                     elif ext in ["mp4", "mkv", "mov", "webm"]:
                         markup = make_shazam_markup(file_path)
                         sent_msg = bot.send_video(chat_id, f, reply_markup=markup, reply_to_message_id=message.message_id, timeout=120)
@@ -3000,15 +3064,15 @@ def setup_intro():
     try:
         if not bot.get_my_description().description.strip():
             bot.set_my_description(description=INTRO_TEXT)
-        print("[inline-audio-v7] groups=%s all_group_messages=%s" %
+        print("[inline-audio-v8] groups=%s all_group_messages=%s" %
               (bot.user.can_join_groups, bot.user.can_read_all_group_messages))
     except Exception as exc:
         logging.warning("Telegram profile: %s", type(exc).__name__)
 
 
 if __name__ == '__main__':
-    print("Bot running... [inline-audio-v7] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
-    print("[inline-audio-v7] open_tracks=%d" % len(OPEN_TRACKS))
+    print("Bot running... [inline-audio-v8] banner=%s guide=%s" % tuple(os.path.isfile(os.path.join(ASSETS, name)) for name in ("banner.png", "guide.png")))
+    print("[inline-audio-v8] open_tracks=%d" % len(OPEN_TRACKS))
     bot.remove_webhook()
     threading.Thread(target=setup_intro, daemon=True).start()
     threading.Thread(target=monitor_groups, daemon=True).start()
